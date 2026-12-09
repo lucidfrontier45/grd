@@ -87,11 +87,20 @@ fn write_state_file(path: &Path, content: &str) -> std::io::Result<()> {
 pub struct CachedRelease {
     pub tag: String,
     pub asset: String,
+    /// GitHub asset ID of what was installed. `None` for entries recorded
+    /// before this field existed; such entries never satisfy an up-to-date
+    /// check, so the next install refreshes them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<u64>,
     pub destination: String,
     /// Final on-disk filename, platform-specific (e.g. `fd.exe` on Windows).
     /// Absent in state files written before `--rename` existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binary: Option<String>,
+    /// Whether the asset was saved raw (`--no-decompress`) rather than
+    /// extracted. `None` for legacy entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw: Option<bool>,
 }
 
 impl CachedRelease {
@@ -110,6 +119,37 @@ impl CachedRelease {
             bin_name.to_string()
         }
     }
+
+    /// True when this record describes exactly the requested install.
+    ///
+    /// Every identity field must be present and match: legacy records missing
+    /// [`CachedRelease::asset_id`] or [`CachedRelease::raw`] never match, so the
+    /// next install re-checks the output and refreshes the record.
+    pub fn matches_install(
+        &self,
+        tag: &str,
+        asset_id: u64,
+        destination: &str,
+        output: &str,
+        raw: bool,
+    ) -> bool {
+        self.tag == tag
+            && self.asset_id == Some(asset_id)
+            && self.destination == destination
+            && self.binary.as_deref() == Some(output)
+            && self.raw == Some(raw)
+    }
+}
+
+/// Identity of an install to record.
+pub struct InstallRecord<'a> {
+    pub repo: &'a str,
+    pub asset: &'a str,
+    pub tag: &'a str,
+    pub asset_id: u64,
+    pub destination: &'a Path,
+    pub binary: &'a str,
+    pub raw: bool,
 }
 
 #[derive(Serialize, Deserialize, Default, Debug)]
@@ -124,6 +164,12 @@ pub struct State {
     /// `GITHUB_TOKEN` is set in the environment. Stored in plaintext.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_pat: Option<String>,
+
+    /// Private raw-asset cache directory, recorded when it had to be created
+    /// under a shared temp root (see `cache::Cache::resolve`). Storing the path
+    /// here lets later runs reuse the same private directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_dir: Option<String>,
 
     /// How many of the newest stable releases to walk when the owner-marked
     /// "Latest" release is not a usable upgrade hint; the release-list walk
@@ -266,6 +312,14 @@ impl State {
         self.github_pat = None;
     }
 
+    pub fn get_cache_dir(&self) -> Option<&str> {
+        self.cache_dir.as_deref()
+    }
+
+    pub fn set_cache_dir(&mut self, dir: &str) {
+        self.cache_dir = Some(dir.to_string());
+    }
+
     /// The stable-release scan limit, with values below 1 treated as unset.
     pub fn get_stable_scan_limit(&self) -> usize {
         match self.stable_scan_limit {
@@ -294,8 +348,29 @@ impl State {
             CachedRelease {
                 tag: tag.to_string(),
                 asset: asset_name.to_string(),
+                asset_id: None,
                 destination,
                 binary: Some(binary.to_string()),
+                raw: None,
+            },
+        );
+        Ok(())
+    }
+
+    /// Record a full install, including the asset ID and whether the result
+    /// was saved raw, so a later run can tell whether the output already
+    /// matches the request.
+    pub fn record_install(&mut self, record: &InstallRecord) -> Result<()> {
+        let destination = storable_path(record.destination)?.to_string();
+        self.versions.insert(
+            record.repo.to_string(),
+            CachedRelease {
+                tag: record.tag.to_string(),
+                asset: record.asset.to_string(),
+                asset_id: Some(record.asset_id),
+                destination,
+                binary: Some(record.binary.to_string()),
+                raw: Some(record.raw),
             },
         );
         Ok(())
@@ -647,8 +722,10 @@ destination = "/usr/local/bin"
         let entry = CachedRelease {
             tag: "v1.0.0".to_string(),
             asset: "foo.tar.gz".to_string(),
+            asset_id: Some(7),
             destination: "/usr/local/bin".to_string(),
             binary: Some("renamed".to_string()),
+            raw: Some(false),
         };
         assert_eq!(entry.installed_filename("owner/repo"), "renamed");
     }
@@ -658,8 +735,10 @@ destination = "/usr/local/bin"
         let entry = CachedRelease {
             tag: "v1.0.0".to_string(),
             asset: "foo.tar.gz".to_string(),
+            asset_id: None,
             destination: String::new(),
             binary: None,
+            raw: None,
         };
         let expected = if cfg!(windows) {
             "tool.exe".to_string()
@@ -683,11 +762,62 @@ destination = "/usr/local/bin"
         let without = CachedRelease {
             tag: "v1".to_string(),
             asset: "a.tar.gz".to_string(),
+            asset_id: None,
             destination: String::new(),
             binary: None,
+            raw: None,
         };
         let content = toml::to_string_pretty(&without).unwrap();
         assert!(!content.contains("binary"));
+    }
+
+    #[test]
+    fn test_matches_install_checks_all_identity_fields() {
+        let entry = CachedRelease {
+            tag: "v1.0.0".to_string(),
+            asset: "app.tar.gz".to_string(),
+            asset_id: Some(42),
+            destination: "/opt/bin".to_string(),
+            binary: Some("app".to_string()),
+            raw: Some(false),
+        };
+        assert!(entry.matches_install("v1.0.0", 42, "/opt/bin", "app", false));
+        // Any single mismatch fails the whole check.
+        assert!(!entry.matches_install("v2.0.0", 42, "/opt/bin", "app", false));
+        assert!(!entry.matches_install("v1.0.0", 43, "/opt/bin", "app", false));
+        assert!(!entry.matches_install("v1.0.0", 42, "/usr/bin", "app", false));
+        assert!(!entry.matches_install("v1.0.0", 42, "/opt/bin", "other", false));
+        assert!(!entry.matches_install("v1.0.0", 42, "/opt/bin", "app", true));
+    }
+
+    #[test]
+    fn test_legacy_record_without_identity_does_not_match() {
+        let entry = CachedRelease {
+            tag: "v1.0.0".to_string(),
+            asset: "app.tar.gz".to_string(),
+            asset_id: None,
+            destination: "/opt/bin".to_string(),
+            binary: Some("app".to_string()),
+            raw: None,
+        };
+        assert!(
+            !entry.matches_install("v1.0.0", 42, "/opt/bin", "app", false),
+            "a legacy record must not satisfy an up-to-date check"
+        );
+    }
+
+    #[test]
+    fn test_cache_dir_roundtrip() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_path = dir.path().join("state.toml");
+        let _env = StatePathEnvGuard::set(&state_path);
+
+        let mut state = State::default();
+        assert_eq!(state.get_cache_dir(), None);
+        state.set_cache_dir("/tmp/grd-cache-abc");
+        state.save().unwrap();
+
+        assert_eq!(State::load().get_cache_dir(), Some("/tmp/grd-cache-abc"));
     }
 
     #[test]

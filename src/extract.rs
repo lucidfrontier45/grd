@@ -15,46 +15,43 @@ use crate::{
     naming::{Platform, base_name, is_windows, strip_exe_suffix},
 };
 
-/// A download source that can be read more than once.
+/// The cached raw asset, read from disk.
 ///
 /// The platform-suffix lookup needs a second pass over a tar archive when the
-/// binary is not found by an exact match, so the bytes (or the temp file) are
-/// kept around instead of being consumed by the first pass.
-enum ArchiveSource {
-    Memory(Vec<u8>),
-    Disk(NamedTempFile),
+/// binary is not found by an exact match, so the file is reopened instead of
+/// being consumed by the first pass.
+enum ArchiveSource<'a> {
+    Path(&'a Path),
+    Download(&'a DownloadSource),
 }
 
-impl ArchiveSource {
-    fn new(source: DownloadSource) -> Self {
-        match source {
-            DownloadSource::Memory(bytes) => Self::Memory(bytes),
-            DownloadSource::Disk(file) => Self::Disk(file),
+impl<'a> ArchiveSource<'a> {
+    #[cfg(test)]
+    fn new(path: &'a Path) -> Self {
+        Self::Path(path)
+    }
+
+    fn open(&self) -> Result<File> {
+        match self {
+            Self::Path(path) => File::open(path),
+            Self::Download(source) => source.open(),
         }
+        .context("Failed to open raw asset")
     }
 
-    /// A fresh reader over the source bytes.
-    fn reader(&self) -> Result<Box<dyn Read + '_>> {
-        Ok(match self {
-            Self::Memory(bytes) => Box::new(io::Cursor::new(bytes)),
-            Self::Disk(file) => Box::new(File::open(file.path())?),
-        })
+    /// A fresh reader over the cached file.
+    fn reader(&self) -> Result<Box<dyn Read + 'a>> {
+        Ok(Box::new(self.open()?))
     }
 
-    /// A fresh buffered reader over the source bytes.
-    fn buf_reader(&self) -> Result<Box<dyn BufRead + '_>> {
-        Ok(match self {
-            Self::Memory(bytes) => Box::new(io::BufReader::new(io::Cursor::new(bytes))),
-            Self::Disk(file) => Box::new(io::BufReader::new(File::open(file.path())?)),
-        })
+    /// A fresh buffered reader over the cached file.
+    fn buf_reader(&self) -> Result<Box<dyn BufRead + 'a>> {
+        Ok(Box::new(io::BufReader::new(self.open()?)))
     }
 
-    /// A fresh seekable reader over the source bytes.
-    fn read_seek(&self) -> Result<Box<dyn ReadSeek + '_>> {
-        Ok(match self {
-            Self::Memory(bytes) => Box::new(io::Cursor::new(bytes)),
-            Self::Disk(file) => Box::new(File::open(file.path())?),
-        })
+    /// A fresh seekable reader over the cached file.
+    fn read_seek(&self) -> Result<Box<dyn ReadSeek + 'a>> {
+        Ok(Box::new(self.open()?))
     }
 }
 
@@ -173,7 +170,48 @@ fn select_suffix_candidate<'a>(
 /// repository basename, see `main::resolve_out_name` — and the extractor
 /// never re-derives it. `platform` is the selected target platform.
 pub fn extract_and_save(
-    source: DownloadSource,
+    source_path: &Path,
+    filename: &str,
+    lookup_name: &str,
+    out_name: &str,
+    dest_dir: &Path,
+    no_decompress: bool,
+    platform: Platform<'_>,
+) -> Result<String> {
+    extract_source(
+        ArchiveSource::Path(source_path),
+        filename,
+        lookup_name,
+        out_name,
+        dest_dir,
+        no_decompress,
+        platform,
+    )
+}
+
+/// Install from a download, retaining its open handle if caching is disabled.
+pub fn install_download(
+    source: &DownloadSource,
+    filename: &str,
+    lookup_name: &str,
+    out_name: &str,
+    dest_dir: &Path,
+    no_decompress: bool,
+    platform: Platform<'_>,
+) -> Result<String> {
+    extract_source(
+        ArchiveSource::Download(source),
+        filename,
+        lookup_name,
+        out_name,
+        dest_dir,
+        no_decompress,
+        platform,
+    )
+}
+
+fn extract_source(
+    source: ArchiveSource<'_>,
     filename: &str,
     lookup_name: &str,
     out_name: &str,
@@ -182,8 +220,6 @@ pub fn extract_and_save(
     platform: Platform<'_>,
 ) -> Result<String> {
     fs::create_dir_all(dest_dir).context("Failed to create destination directory")?;
-
-    let source = ArchiveSource::new(source);
 
     if no_decompress {
         save_raw(&source, out_name, dest_dir)?;
@@ -392,16 +428,15 @@ fn write_tar_entry<R: Read>(
     Ok(())
 }
 
+/// Copy the cached bytes to `dest_dir` under `target_bin_name`.
+///
+/// The cache entry itself is never moved or modified, so it stays available
+/// for a later install.
 fn save_raw(source: &ArchiveSource, target_bin_name: &str, dest_dir: &Path) -> Result<()> {
     let out_path = dest_dir.join(target_bin_name);
-    match source {
-        ArchiveSource::Memory(bytes) => {
-            fs::write(&out_path, bytes).context("Failed to write file")?;
-        }
-        ArchiveSource::Disk(temp_file) => {
-            fs::copy(temp_file.path(), &out_path).context("Failed to copy file")?;
-        }
-    }
+    let mut input = source.open()?;
+    let mut output = File::create(&out_path).context("Failed to create raw asset output")?;
+    io::copy(&mut input, &mut output).context("Failed to copy raw asset")?;
     #[cfg(unix)]
     set_permissions(&out_path)?;
     Ok(())
@@ -425,6 +460,14 @@ mod tests {
 
     use super::*;
 
+    /// Write `bytes` to a temporary file that lives for the test.
+    fn src_file(bytes: impl Into<Vec<u8>>) -> NamedTempFile {
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(&bytes.into()).unwrap();
+        file.flush().unwrap();
+        file
+    }
+
     #[test]
     fn test_readseek_trait() {
         let data = vec![1, 2, 3, 4, 5];
@@ -438,9 +481,9 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let dest_dir = temp_dir.path();
-        let source = DownloadSource::Memory(vec![1, 2, 3, 4, 5]);
+        let source = src_file(vec![1, 2, 3, 4, 5]);
 
-        let result = save_raw(&ArchiveSource::new(source), "test.bin", dest_dir);
+        let result = save_raw(&ArchiveSource::new(source.path()), "test.bin", dest_dir);
         assert!(result.is_ok());
 
         let file_path = dest_dir.join("test.bin");
@@ -459,9 +502,8 @@ mod tests {
 
         let mut temp_file = NamedTempFile::new().unwrap();
         temp_file.write_all(b"test content").unwrap();
-        let source = DownloadSource::Disk(temp_file);
 
-        let result = save_raw(&ArchiveSource::new(source), "test.bin", dest_dir);
+        let result = save_raw(&ArchiveSource::new(temp_file.path()), "test.bin", dest_dir);
         assert!(result.is_ok());
 
         let file_path = dest_dir.join("test.bin");
@@ -494,10 +536,10 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let dest = temp_dir.path();
-        let source = DownloadSource::Memory(compressed);
+        let source = src_file(compressed);
 
         let result = extract_tar_xz(
-            &ArchiveSource::new(source),
+            &ArchiveSource::new(source.path()),
             "my-app",
             "my-app",
             dest,
@@ -538,10 +580,10 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let dest = temp_dir.path();
-        let source = DownloadSource::Memory(compressed);
+        let source = src_file(compressed);
 
         let result = extract_tar_xz(
-            &ArchiveSource::new(source),
+            &ArchiveSource::new(source.path()),
             "my-app",
             "my-app",
             dest,
@@ -557,10 +599,10 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let dest = temp_dir.path();
         let corrupted_data = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x00];
-        let source = DownloadSource::Memory(corrupted_data);
+        let source = src_file(corrupted_data);
 
         let result = extract_tar_xz(
-            &ArchiveSource::new(source),
+            &ArchiveSource::new(source.path()),
             "my-app",
             "my-app",
             dest,
@@ -581,10 +623,10 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let dest = temp_dir.path();
-        let source = DownloadSource::Memory(vec![1, 2, 3]);
+        let source = src_file(vec![1, 2, 3]);
 
         let result = extract_and_save(
-            source,
+            source.path(),
             "foo.tar.xz",
             "app",
             "foo.tar.xz",
@@ -604,10 +646,10 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let dest_dir = temp_dir.path();
-        let source = DownloadSource::Memory(vec![1, 2, 3, 4, 5]);
+        let source = src_file(vec![1, 2, 3, 4, 5]);
 
         let result = extract_and_save(
-            source,
+            source.path(),
             "test.bin",
             "app",
             "test.bin",
@@ -627,10 +669,10 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let dest_dir = temp_dir.path();
-        let source = DownloadSource::Memory(vec![]);
+        let source = src_file(vec![]);
 
         let written = extract_and_save(
-            source,
+            source.path(),
             "test.bin",
             "app",
             "app.exe",
@@ -649,10 +691,10 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let dest_dir = temp_dir.path();
-        let source = DownloadSource::Memory(vec![]);
+        let source = src_file(vec![]);
 
         let written = extract_and_save(
-            source,
+            source.path(),
             "test.bin",
             "app",
             "app",
@@ -814,7 +856,7 @@ mod tests {
 
         // Repo basename is `a`, so the default lookup is `a`; the Windows
         // archive ships the executable as `a.exe`.
-        let source = DownloadSource::Memory(zip_with_entries(&[
+        let source = src_file(zip_with_entries(&[
             ("a-0.1/", b""),
             ("a-0.1/a.exe", b"binary-bytes"),
         ]));
@@ -822,7 +864,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let dest = temp_dir.path();
         let written = extract_and_save(
-            source,
+            source.path(),
             "a.zip",
             "a",
             "a.exe",
@@ -840,7 +882,7 @@ mod tests {
     fn test_extract_zip_exe_entry_not_matched_off_windows() {
         use tempfile::TempDir;
 
-        let source = DownloadSource::Memory(zip_with_entries(&[
+        let source = src_file(zip_with_entries(&[
             ("a-0.1/", b""),
             ("a-0.1/a.exe", b"binary-bytes"),
         ]));
@@ -848,7 +890,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let dest = temp_dir.path();
         let result = extract_and_save(
-            source,
+            source.path(),
             "a.zip",
             "a",
             "a",
@@ -864,7 +906,7 @@ mod tests {
         use tempfile::TempDir;
 
         // The entry has no `.exe`, but a Windows target always gets one.
-        let source = DownloadSource::Memory(zip_with_entries(&[
+        let source = src_file(zip_with_entries(&[
             ("a-0.1/", b""),
             ("a-0.1/a", b"binary-bytes"),
         ]));
@@ -872,7 +914,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let dest = temp_dir.path();
         let written = extract_and_save(
-            source,
+            source.path(),
             "a.zip",
             "a",
             "a.exe",
@@ -892,7 +934,7 @@ mod tests {
     fn test_extract_tar_gz_matches_platform_suffix() {
         use tempfile::TempDir;
 
-        let source = DownloadSource::Memory(tar_gz_with_entries(&[
+        let source = src_file(tar_gz_with_entries(&[
             ("app-1.0/", b""),
             ("app-1.0/app-bin-linux-x64", b"linux-bytes"),
         ]));
@@ -900,7 +942,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let dest = temp_dir.path();
         let written = extract_and_save(
-            source,
+            source.path(),
             "app.tar.gz",
             "app-bin",
             "app-bin",
@@ -919,7 +961,7 @@ mod tests {
     fn test_extract_zip_matches_platform_suffix_on_windows() {
         use tempfile::TempDir;
 
-        let source = DownloadSource::Memory(zip_with_entries(&[
+        let source = src_file(zip_with_entries(&[
             ("app-1.0/", b""),
             ("app-1.0/app-bin-windows-x64.exe", b"windows-bytes"),
         ]));
@@ -927,7 +969,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let dest = temp_dir.path();
         let written = extract_and_save(
-            source,
+            source.path(),
             "app.zip",
             "app-bin",
             "app-bin.exe",
@@ -949,7 +991,7 @@ mod tests {
     fn test_exact_match_wins_over_platform_suffix() {
         use tempfile::TempDir;
 
-        let source = DownloadSource::Memory(tar_gz_with_entries(&[
+        let source = src_file(tar_gz_with_entries(&[
             ("app-1.0/app-bin", b"exact-bytes"),
             ("app-1.0/app-bin-linux-x64", b"suffix-bytes"),
         ]));
@@ -957,7 +999,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let dest = temp_dir.path();
         let written = extract_and_save(
-            source,
+            source.path(),
             "app.tar.gz",
             "app-bin",
             "app-bin",
@@ -976,7 +1018,7 @@ mod tests {
     fn test_platform_suffix_picks_the_target_platform() {
         use tempfile::TempDir;
 
-        let source = DownloadSource::Memory(zip_with_entries(&[
+        let source = src_file(zip_with_entries(&[
             ("app-1.0/app-bin-linux-x64", b"linux-bytes"),
             ("app-1.0/app-bin-windows-x64.exe", b"windows-bytes"),
         ]));
@@ -984,7 +1026,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let dest = temp_dir.path();
         let written = extract_and_save(
-            source,
+            source.path(),
             "app.zip",
             "app-bin",
             "app-bin",
@@ -1003,7 +1045,7 @@ mod tests {
     fn test_platform_suffix_tie_is_an_error() {
         use tempfile::TempDir;
 
-        let source = DownloadSource::Memory(zip_with_entries(&[
+        let source = src_file(zip_with_entries(&[
             ("app-1.0/app-bin-linux-x64", b"one"),
             ("app-1.0/app-bin-linux-x86_64", b"two"),
         ]));
@@ -1011,7 +1053,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let dest = temp_dir.path();
         let result = extract_and_save(
-            source,
+            source.path(),
             "app.zip",
             "app-bin",
             "app-bin",
@@ -1033,12 +1075,12 @@ mod tests {
     fn test_platform_suffix_ignores_unrelated_names() {
         use tempfile::TempDir;
 
-        let source = DownloadSource::Memory(tar_gz_with_entries(&[("pi-1.0/pilot", b"junk")]));
+        let source = src_file(tar_gz_with_entries(&[("pi-1.0/pilot", b"junk")]));
 
         let temp_dir = TempDir::new().unwrap();
         let dest = temp_dir.path();
         let result = extract_and_save(
-            source,
+            source.path(),
             "pi.tar.gz",
             "pi",
             "pi",
@@ -1056,7 +1098,7 @@ mod tests {
     fn test_platform_suffix_accepts_a_version_tag() {
         use tempfile::TempDir;
 
-        let source = DownloadSource::Memory(tar_gz_with_entries(&[(
+        let source = src_file(tar_gz_with_entries(&[(
             "app-1.0/app-bin-v1.2.3",
             b"tagged-bytes",
         )]));
@@ -1064,7 +1106,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let dest = temp_dir.path();
         let written = extract_and_save(
-            source,
+            source.path(),
             "app.tar.gz",
             "app-bin",
             "app-bin",
@@ -1084,7 +1126,7 @@ mod tests {
     fn test_platform_suffix_ignores_the_exe_suffix_on_windows() {
         use tempfile::TempDir;
 
-        let source = DownloadSource::Memory(zip_with_entries(&[(
+        let source = src_file(zip_with_entries(&[(
             "app-1.0/app-bin-windows-x64.exe",
             b"windows-bytes",
         )]));
@@ -1092,7 +1134,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let dest = temp_dir.path();
         let written = extract_and_save(
-            source,
+            source.path(),
             "app.zip",
             "app-bin.exe",
             "app-bin.exe",
@@ -1114,7 +1156,7 @@ mod tests {
     fn test_default_lookup_matches_platform_suffix() {
         use tempfile::TempDir;
 
-        let source = DownloadSource::Memory(tar_gz_with_entries(&[(
+        let source = src_file(tar_gz_with_entries(&[(
             "app-1.0/app-bin-linux-x64",
             b"linux-bytes",
         )]));
@@ -1122,7 +1164,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let dest = temp_dir.path();
         let written = extract_and_save(
-            source,
+            source.path(),
             "app.tar.gz",
             "app",
             "app",
@@ -1143,7 +1185,7 @@ mod tests {
     fn test_platform_suffix_installs_a_lone_foreign_os_candidate() {
         use tempfile::TempDir;
 
-        let source = DownloadSource::Memory(zip_with_entries(&[(
+        let source = src_file(zip_with_entries(&[(
             "app-1.0/app-windows-x64.exe",
             b"windows-bytes",
         )]));
@@ -1151,7 +1193,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let dest = temp_dir.path();
         let written = extract_and_save(
-            source,
+            source.path(),
             "app.zip",
             "app",
             "app",
@@ -1172,7 +1214,7 @@ mod tests {
         // Regression: opensec-git/Pi-Bolt ships `pi-bolt-linux-x64/LICENSE.pi`
         // *before* `pi-bolt-linux-x64/pi`; a raw `ends_with("pi")` matched the
         // license file and installed it as the binary.
-        let source = DownloadSource::Memory(tar_gz_with_entries(&[
+        let source = src_file(tar_gz_with_entries(&[
             ("pi-bolt-linux-x64/", b""),
             ("pi-bolt-linux-x64/LICENSE.pi", b"MIT License"),
             ("pi-bolt-linux-x64/pi", b"#!/bin/sh\necho pi\n"),
@@ -1181,7 +1223,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let dest = temp_dir.path();
         let result = extract_and_save(
-            source,
+            source.path(),
             "pi-bolt.tar.gz",
             "pi",
             "pi-bolt",
@@ -1204,7 +1246,7 @@ mod tests {
     fn test_extract_tar_xz_skips_name_suffix_collision() {
         use tempfile::TempDir;
 
-        let source = DownloadSource::Memory(tar_xz_with_entries(&[
+        let source = src_file(tar_xz_with_entries(&[
             ("pi-bolt-linux-x64/", b""),
             ("pi-bolt-linux-x64/LICENSE.pi", b"MIT License"),
             ("pi-bolt-linux-x64/pi", b"binary-bytes"),
@@ -1213,7 +1255,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let dest = temp_dir.path();
         let result = extract_and_save(
-            source,
+            source.path(),
             "pi-bolt.tar.xz",
             "pi",
             "pi-bolt",
@@ -1233,7 +1275,7 @@ mod tests {
     fn test_extract_zip_skips_name_suffix_collision() {
         use tempfile::TempDir;
 
-        let source = DownloadSource::Memory(zip_with_entries(&[
+        let source = src_file(zip_with_entries(&[
             ("app-0.1/", b""),
             ("app-0.1/LICENSE.pi", b"MIT License"),
             ("app-0.1/pi", b"binary-bytes"),
@@ -1242,7 +1284,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let dest = temp_dir.path();
         let result = extract_and_save(
-            source,
+            source.path(),
             "app.zip",
             "pi",
             "pi-bolt",
@@ -1264,10 +1306,10 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let dest = temp_dir.path();
         // Archive holds "my-app"; we look it up by that name but write "renamed".
-        let source = DownloadSource::Memory(tar_gz_with("my-app", b"hello"));
+        let source = src_file(tar_gz_with("my-app", b"hello"));
 
         let result = extract_and_save(
-            source,
+            source.path(),
             "app.tar.gz",
             "my-app",
             "renamed",
@@ -1299,11 +1341,11 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let dest = temp_dir.path();
-        let source = DownloadSource::Memory(tar_gz_with("my-app", b"hello"));
+        let source = src_file(tar_gz_with("my-app", b"hello"));
 
         // --rename must not be used as a fallback lookup key.
         let result = extract_and_save(
-            source,
+            source.path(),
             "app.tar.gz",
             "other",
             "renamed",
@@ -1326,10 +1368,10 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let dest_dir = temp_dir.path();
-        let source = DownloadSource::Memory(b"payload".to_vec());
+        let source = src_file(b"payload".to_vec());
 
         let result = extract_and_save(
-            source,
+            source.path(),
             "asset.tar.gz",
             "app",
             "renamed",

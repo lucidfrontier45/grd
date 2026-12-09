@@ -192,13 +192,6 @@ Specify destination directory:
 grd owner/repo --destination /usr/local/bin
 ```
 
-Set a custom memory limit (e.g., 50MB):
-
-```bash
-grd owner/repo --memory-limit 52428800
-```
-
-
 Download for a specific platform (explicit OS/arch):
 
 ```bash
@@ -220,11 +213,46 @@ grd owner/repo --no-ext-filter
 
 
 
-## Memory Usage
+## Raw Asset Cache
 
-- Downloads smaller than the memory limit are loaded entirely into RAM for processing.
-- Larger downloads use temporary files to avoid excessive memory consumption.
-- The default limit is 100MB, but can be adjusted with `--memory-limit`.
+`grd` keeps the unextracted bytes of each downloaded release asset so the same
+asset is not downloaded twice. Entries are keyed by GitHub's asset ID, not by
+filename or tag, so a replacement uploaded under the same name is treated as a
+distinct asset.
+
+The cache lives in a per-user private directory:
+
+- On Linux, an `XDG_RUNTIME_DIR` when set, else a private temp root; on macOS
+  and Windows the per-user temp directory is used, with a `grd-cache` child.
+- When only a shared temp root is available, `grd` creates a private directory
+  with a random name atomically (forced to owner-only on Unix) and records its
+  path in `~/.grd/state.toml` so later runs reuse it. `GRD_CACHE_DIR` overrides
+  the location.
+- On Unix, the cache is created with owner-only permissions and `grd`
+  verifies its ownership, permissions, and parent directories. On Windows,
+  `grd` checks the actual owners and ACLs of the cache and its parents; being
+  under the user profile alone is not sufficient. When these checks fail,
+  `grd` installs from an anonymous temporary file instead of reusing or
+  publishing a cache entry.
+
+- **When it is used**: the cache is consulted only after the release and asset
+  have been selected. A cached file is reused when it still exists and its size
+  matches the asset metadata; anything else falls back to a fresh download.
+- **What it enables**: reinstalling into a new `--destination`, re-running after
+  the installed binary was deleted, and switching to `--no-decompress` all reuse
+  the cached bytes without downloading the asset again. With `--no-decompress`
+  the bytes are copied to the output path; the cache entry is left untouched.
+- **Temporary**: the cache is not managed by `grd`. It has no expiry or size
+  limit, so entries accumulate until the OS or you remove them. A removed entry
+  is simply a cache miss.
+- **Bypass**: `--force` skips both the install shortcut and the cache lookup and
+  downloads the asset again. The cached copy is replaced only once the new
+  download completes with the expected size, so an interrupted or failed
+  download never leaves a partial entry or overwrites a valid one.
+
+The install shortcut (see [Version Cache](#version-cache)) is independent: when
+no installation work is needed, `grd` exits without touching the raw cache or
+downloading anything.
 
 ## Extension Filter
 
@@ -340,8 +368,12 @@ To avoid redundant downloads, `grd` caches the last-downloaded release version p
 repository in `~/.grd/state.toml`:
 
 - **When checked**: On every run *without* `--tag` or `--force`.
-- **Conditions for a hit**: The target binary already exists on disk **and** the
-  cached release tag **and** asset name both match the latest release from GitHub.
+- **Conditions for a hit**: The recorded install must describe exactly this
+  request — the GitHub asset ID, destination directory, output filename, and
+  whether the result was extracted or saved raw (`--no-decompress`) — **and** the
+  output file must still exist on disk. Entries written by older versions lack
+  the asset ID and raw flag, so they never hit: the next install re-checks the
+  output, refreshes the record, and reuses the raw cache when it can.
 - **On hit**: Prints `Already at <asset> version <tag>` and exits without downloading.
 - **On miss or not checked**: Proceeds to download, then updates the cache.
 - **Bypass**: Use `--force` to skip the cache and force a fresh download.
@@ -350,11 +382,14 @@ repository in `~/.grd/state.toml`:
 - **Format**: TOML keyed by `"owner/repo"`:
   ```toml
   [versions]
-  "owner/repo" = { tag = "v1.0.0", asset = "app-linux-x86_64.tar.gz", destination = "/usr/local/bin" }
+  "owner/repo" = { tag = "v1.0.0", asset = "app-linux-x86_64.tar.gz", asset_id = 123456789, destination = "/usr/local/bin", binary = "app", raw = false }
   ```
+  - `asset_id` records the GitHub asset ID that was installed.
   - `destination` is mandatory and records where the binary was installed.
   - `binary` records the installed filename (e.g. `fd.exe` on Windows). Entries written before `--rename` existed omit it; `grd remove` and `grd info` then fall back to the repo basename.
+  - `raw` records whether the asset was saved raw (`--no-decompress`) rather than extracted.
   - An optional `default_install_dir` at the top level may be set via `grd register <path>`. When `--destination` is not passed, newly downloaded releases use this path.
+  - An optional `cache_dir` at the top level records a private raw-asset cache directory created under a shared temp root.
   - An optional `stable_scan_limit` at the top level bounds the release-list walk used to resolve "latest" (see [Version Resolution](#version-resolution)); invalid values (below 1, negative, non-integer) fall back to the default of 20 instead of corrupting the state file.
   - Paths kept in the state file must be valid UTF-8, because the file itself is TOML. A `--destination` or a registered install directory whose bytes are not valid UTF-8 is rejected with an error instead of being stored mangled, which would point later installs at a different directory.
 
@@ -373,8 +408,7 @@ repository in `~/.grd/state.toml`:
 - `--exclude`: Comma-separated words to exclude from asset matching
 - `--no-decompress`: Save downloaded file without decompressing/extracting it
 - `--no-ext-filter`: Disable the default extension allowlist (see Extension Filter below)
-- `--memory-limit`: Memory limit in bytes; downloads larger than this use temp files (default: 104857600, i.e., 100MB)
-- `--force`: Skip the version cache check and force a fresh download.
+- `--force`: Skip the version cache check and the raw asset cache, forcing a fresh download.
 - `--dry-run`: Simulate installation without downloading. Resolves the release and asset, reports what would happen (e.g., `[dry-run] would install 'grd' to /usr/local/bin`), and exits without downloading, extracting, creating directories, or writing state. Never prompts; ignores `--force`.
 
 - `-y / --yes`: Skip the upgrade confirmation prompt.

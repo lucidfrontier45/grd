@@ -505,6 +505,7 @@ dependencies = [
  "dotenv-ng",
  "flate2",
  "indicatif",
+ "libc",
  "lzma-rs",
  "serde",
  "serde_json",
@@ -513,6 +514,7 @@ dependencies = [
  "toml",
  "ureq",
  "urlencoding",
+ "windows-sys 0.61.2",
  "zip",
 ]
 
