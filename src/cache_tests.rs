@@ -246,7 +246,13 @@ fn test_no_decompress_reuses_the_cached_bytes() {
 
     let extracted_dir = TempDir::new().unwrap();
     let source = download_asset(&agent(), &asset, &cache, false).unwrap();
-    extract(source.path(), &asset.name, "app", extracted_dir.path(), false);
+    extract(
+        source.path(),
+        &asset.name,
+        "app",
+        extracted_dir.path(),
+        false,
+    );
     assert_eq!(
         fs::read(extracted_dir.path().join("app")).unwrap(),
         b"binary-bytes"
@@ -293,10 +299,7 @@ fn test_rename_then_no_decompress_refreshes_and_reuses() {
     let source = download_asset(&agent(), &asset, &cache, false).unwrap();
     let written = extract(source.path(), &asset.name, "tool", dest.path(), false);
     assert_eq!(written, "tool");
-    assert_eq!(
-        fs::read(dest.path().join("tool")).unwrap(),
-        b"binary-bytes"
-    );
+    assert_eq!(fs::read(dest.path().join("tool")).unwrap(), b"binary-bytes");
 
     let mut state = State::default();
     state

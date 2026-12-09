@@ -269,8 +269,7 @@ fn test_default_lookup_finds_exe_in_zip_on_windows_target() {
 /// under that name: `app-bin` finds `app-bin-linux-x64`.
 #[test]
 fn test_bin_name_matches_platform_suffix() {
-    let source =
-        write_asset(zip_with_entry("app-1.0/app-bin-linux-x64", b"binary-bytes"));
+    let source = write_asset(zip_with_entry("app-1.0/app-bin-linux-x64", b"binary-bytes"));
     let dir = TempDir::new().unwrap();
     let dest = dir.path();
 

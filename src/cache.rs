@@ -100,7 +100,9 @@ impl Cache {
                 Self { dir, trusted: true }
             }
             Err(e) => {
-                eprintln!("Warning: cannot create a private cache directory ({e}); caching disabled");
+                eprintln!(
+                    "Warning: cannot create a private cache directory ({e}); caching disabled"
+                );
                 Self {
                     dir: base.join(CACHE_DIR_NAME),
                     trusted: false,
@@ -137,7 +139,8 @@ impl Cache {
         }
         let path = self.cached_path(asset.id);
         let metadata = fs::symlink_metadata(&path).ok()?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() != asset.size {
+        if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() != asset.size
+        {
             return None;
         }
         Some(path)
@@ -181,8 +184,16 @@ fn private_temp_root() -> Option<PathBuf> {
     verify_private_dir(&temp).is_ok().then_some(temp)
 }
 
-/// On non-Unix platforms the OS temp directory is per-user.
-#[cfg(not(unix))]
+/// On Windows the OS temp directory is per-user, but only when it actually
+/// lives inside the user profile (`%LOCALAPPDATA%` / `%USERPROFILE%`). A temp
+/// path pointing elsewhere is not trusted, so caching is disabled for it.
+#[cfg(windows)]
+fn private_temp_root() -> Option<PathBuf> {
+    let temp = env::temp_dir();
+    verify_private_dir(&temp).ok().map(|_| temp)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn private_temp_root() -> Option<PathBuf> {
     Some(env::temp_dir())
 }
@@ -204,16 +215,31 @@ fn create_private_dir(dir: &std::path::Path) -> io::Result<()> {
 
 /// Create the directory if needed, then verify it is private.
 fn prepare_private_dir(dir: &std::path::Path) -> io::Result<()> {
+    let existed = fs::symlink_metadata(dir).is_ok();
     create_private_dir(dir)?;
+    // `DirBuilder::mode` may not reach the final component on every platform;
+    // tighten a directory we just created explicitly.
+    if !existed {
+        #[cfg(unix)]
+        set_dir_mode(dir, 0o700)?;
+    }
     verify_private_dir(dir)
+}
+
+/// Set the permission bits of a directory (Unix only).
+#[cfg(unix)]
+fn set_dir_mode(dir: &std::path::Path, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(dir, fs::Permissions::from_mode(mode))
 }
 
 /// Verify a directory is safe to cache in.
 ///
 /// Rejects symlinks and non-directories. On Unix, requires owner-only
 /// permissions and that the directory is owned by the current user (proven by
-/// creating a probe file and comparing ownership). A probe file also confirms
-/// the directory is writable.
+/// creating a probe file and comparing ownership). On Windows, requires the
+/// directory to live inside the user profile, where the OS applies per-user
+/// ACLs. A probe file also confirms the directory is writable.
 fn verify_private_dir(dir: &std::path::Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(dir)?;
     if metadata.file_type().is_symlink() {
@@ -229,6 +255,8 @@ fn verify_private_dir(dir: &std::path::Path) -> io::Result<()> {
             return Err(invalid("cache directory is not private"));
         }
     }
+    #[cfg(windows)]
+    verify_inside_user_profile(dir)?;
 
     let probe = NamedTempFile::new_in(dir)?;
     #[cfg(unix)]
@@ -244,16 +272,42 @@ fn verify_private_dir(dir: &std::path::Path) -> io::Result<()> {
     Ok(())
 }
 
+/// On Windows, establish that `dir` sits inside the per-user profile, where the
+/// OS applies per-user ACLs. A cache outside it is not trusted.
+#[cfg(windows)]
+fn verify_inside_user_profile(dir: &std::path::Path) -> io::Result<()> {
+    let dir = fs::canonicalize(dir)?;
+    let inside = ["LOCALAPPDATA", "USERPROFILE"]
+        .into_iter()
+        .filter_map(env::var_os)
+        .map(PathBuf::from)
+        .filter_map(|root| fs::canonicalize(root).ok())
+        .any(|root| dir.starts_with(root));
+    if inside {
+        Ok(())
+    } else {
+        Err(invalid(
+            "cache directory is not inside the per-user profile directory",
+        ))
+    }
+}
+
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
 /// Create an atomically named private directory under `base` and keep it.
+///
+/// A random name under a shared temp root avoids colliding with a directory
+/// another user could pre-create. Its mode is forced to owner-only before it is
+/// trusted, so a permissive umask cannot leave it world-readable.
 fn create_private_dir_in(base: &std::path::Path) -> io::Result<PathBuf> {
     let dir = tempfile::Builder::new()
         .prefix(SHARED_DIR_PREFIX)
         .tempdir_in(base)?;
     let path = dir.keep();
+    #[cfg(unix)]
+    set_dir_mode(&path, 0o700)?;
     verify_private_dir(&path)?;
     Ok(path)
 }
@@ -291,7 +345,10 @@ mod tests {
         let link = dir.path().join("link");
         symlink(&target, &link).unwrap();
 
-        assert!(verify_private_dir(&link).is_err(), "a symlink must be rejected");
+        assert!(
+            verify_private_dir(&link).is_err(),
+            "a symlink must be rejected"
+        );
     }
 
     #[cfg(unix)]
@@ -308,5 +365,19 @@ mod tests {
             verify_private_dir(&path).is_err(),
             "group/other permissions must be rejected"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_create_private_dir_in_sets_owner_only_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = tempfile::TempDir::new().unwrap();
+        // A permissive umask must not leak through to the created directory.
+        let dir = create_private_dir_in(base.path()).unwrap();
+
+        assert!(dir.starts_with(base.path()));
+        let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "shared-root cache dir must be owner-only");
     }
 }

@@ -45,9 +45,7 @@ pub fn download_asset(
     cache: &Cache,
     force: bool,
 ) -> Result<DownloadSource> {
-    if !force
-        && let Some(path) = cache.lookup(asset)
-    {
+    if !force && let Some(path) = cache.lookup(asset) {
         println!("Using cached asset '{}'", asset.name);
         return Ok(DownloadSource::Cached(path));
     }
@@ -100,7 +98,11 @@ fn progress_bar(total: u64) -> Result<ProgressBar> {
 
 /// Copy the whole stream into `writer`, advancing `pb`, and return the number
 /// of bytes written.
-fn stream_to<R: Read>(reader: &mut R, writer: &mut impl io::Write, pb: &ProgressBar) -> Result<u64> {
+fn stream_to<R: Read>(
+    reader: &mut R,
+    writer: &mut impl io::Write,
+    pb: &ProgressBar,
+) -> Result<u64> {
     let mut buf = [0; 8192];
     let mut total = 0u64;
     loop {

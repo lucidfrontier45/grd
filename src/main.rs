@@ -7,8 +7,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use grd::{
-    asset,
-    cache,
+    asset, cache,
     cli::{Args, Command, ConfigCommand, GithubPatAction, InstallDirAction},
     config, confirm_upgrade, download, extract, github, naming, state,
 };
@@ -499,7 +498,15 @@ fn install_release(
     // this name instead of re-deriving one.
     let out_name = resolve_out_name(args, repo, &asset.name, platform.os);
     let installed_path = dest.join(&out_name);
-    let up_to_date = is_up_to_date(args, cached, release, asset, dest, &out_name, &installed_path);
+    let up_to_date = is_up_to_date(
+        args,
+        cached,
+        release,
+        asset,
+        dest,
+        &out_name,
+        &installed_path,
+    );
 
     if args.dry_run {
         return dry_run_report(dest, repo, release, asset, &out_name, up_to_date);

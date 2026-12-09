@@ -225,12 +225,14 @@ The cache lives in a per-user private directory:
 - On Linux, an `XDG_RUNTIME_DIR` when set, else a private temp root; on macOS
   and Windows the per-user temp directory is used, with a `grd-cache` child.
 - When only a shared temp root is available, `grd` creates a private directory
-  with a random name atomically and records its path in `~/.grd/state.toml` so
-  later runs reuse it. `GRD_CACHE_DIR` overrides the location.
+  with a random name atomically (forced to owner-only on Unix) and records its
+  path in `~/.grd/state.toml` so later runs reuse it. `GRD_CACHE_DIR` overrides
+  the location.
 - A directory is trusted only when it is a real directory (not a symlink), is
-  owner-only on Unix, and is owned by and writable to the current user. When it
-  cannot be trusted, `grd` still installs, but from a private temporary file it
-  deletes afterwards, without caching or reusing anything.
+  owner-only and owned by the current user on Unix, and lives inside the user
+  profile on Windows — then it is writable. When it cannot be trusted, `grd`
+  still installs, but from a private temporary file it deletes afterwards,
+  without caching or reusing anything.
 
 - **When it is used**: the cache is consulted only after the release and asset
   have been selected. A cached file is reused when it still exists and its size
