@@ -890,6 +890,7 @@ mod tests {
     #[test]
     fn test_select_asset_darwin_exclusion_with_win32() {
         let assets = vec![Asset {
+            id: 1,
             name: "app-x86_64-apple-darwin.tar.gz".to_string(),
             browser_download_url: "https://example.com/app.tar.gz".to_string(),
             size: 1024,
@@ -905,6 +906,7 @@ mod tests {
     #[test]
     fn test_select_asset_darwin_exclusion_with_win64() {
         let assets = vec![Asset {
+            id: 1,
             name: "app-x86_64-darwin.exe".to_string(),
             browser_download_url: "https://example.com/app.exe".to_string(),
             size: 1024,
@@ -920,6 +922,7 @@ mod tests {
     #[test]
     fn test_select_asset_loong64_not_matched_to_x86_64() {
         let assets = vec![Asset {
+            id: 1,
             name: "app-linux-loong64.tar.gz".to_string(),
             browser_download_url: "https://example.com/app.tar.gz".to_string(),
             size: 1024,
@@ -935,6 +938,7 @@ mod tests {
     #[test]
     fn test_select_asset_loong64_matches_loong64() {
         let assets = vec![Asset {
+            id: 1,
             name: "app-linux-loong64.tar.gz".to_string(),
             browser_download_url: "https://example.com/app.tar.gz".to_string(),
             size: 1024,
@@ -978,16 +982,19 @@ mod tests {
     fn test_sort_by_score() {
         let assets = [
             Asset {
+                id: 1,
                 name: "app-darwin-x86_64.tar.gz".to_string(),
                 browser_download_url: "https://example.com/app1.tar.gz".to_string(),
                 size: 1024,
             },
             Asset {
+                id: 1,
                 name: "app-linux-x86_64.tar.gz".to_string(),
                 browser_download_url: "https://example.com/app2.tar.gz".to_string(),
                 size: 2048,
             },
             Asset {
+                id: 1,
                 name: "app-win-x86_64.zip".to_string(),
                 browser_download_url: "https://example.com/app3.zip".to_string(),
                 size: 3072,
@@ -1006,11 +1013,13 @@ mod tests {
     fn test_sort_by_score_same_score_preserves_order() {
         let assets = [
             Asset {
+                id: 1,
                 name: "app-linux-x86_64-v1.tar.gz".to_string(),
                 browser_download_url: "https://example.com/app1.tar.gz".to_string(),
                 size: 1024,
             },
             Asset {
+                id: 1,
                 name: "app-linux-x86_64-v2.tar.gz".to_string(),
                 browser_download_url: "https://example.com/app2.tar.gz".to_string(),
                 size: 2048,
@@ -1028,11 +1037,13 @@ mod tests {
     fn test_select_asset_respects_exclude_filter() {
         let assets = vec![
             Asset {
+                id: 1,
                 name: "app-x86_64-linux-gnu.tar.gz".to_string(),
                 browser_download_url: "https://example.com/app-gnu.tar.gz".to_string(),
                 size: 1024,
             },
             Asset {
+                id: 1,
                 name: "app-x86_64-linux-musl.tar.gz".to_string(),
                 browser_download_url: "https://example.com/app-musl.tar.gz".to_string(),
                 size: 2048,
@@ -1050,11 +1061,13 @@ mod tests {
     fn test_exclude_musl_selects_gnu_asset() {
         let assets = vec![
             Asset {
+                id: 1,
                 name: "app-x86_64-linux-gnu.tar.gz".to_string(),
                 browser_download_url: "https://example.com/app-gnu.tar.gz".to_string(),
                 size: 1024,
             },
             Asset {
+                id: 1,
                 name: "app-x86_64-linux-musl.tar.gz".to_string(),
                 browser_download_url: "https://example.com/app-musl.tar.gz".to_string(),
                 size: 2048,
@@ -1127,11 +1140,13 @@ mod tests {
         for arch in ["x86_64", "aarch64"] {
             let assets = vec![
                 Asset {
+                    id: 1,
                     name: format!("app-{arch}-unknown-linux-gnu.tar.gz"),
                     browser_download_url: "https://example.com/app-gnu.tar.gz".to_string(),
                     size: 1024,
                 },
                 Asset {
+                    id: 1,
                     name: format!("app-{arch}-unknown-linux-musl.tar.gz"),
                     browser_download_url: "https://example.com/app-musl.tar.gz".to_string(),
                     size: 2048,
@@ -1151,11 +1166,13 @@ mod tests {
     fn test_sort_by_score_places_musl_first() {
         let assets = [
             Asset {
+                id: 1,
                 name: "app-x86_64-unknown-linux-gnu.tar.gz".to_string(),
                 browser_download_url: "https://example.com/app-gnu.tar.gz".to_string(),
                 size: 1024,
             },
             Asset {
+                id: 1,
                 name: "app-x86_64-unknown-linux-musl.tar.gz".to_string(),
                 browser_download_url: "https://example.com/app-musl.tar.gz".to_string(),
                 size: 2048,
@@ -1173,16 +1190,19 @@ mod tests {
     fn test_select_asset_sorted_by_score() {
         let assets = vec![
             Asset {
+                id: 1,
                 name: "app-linux-x86_64.tar.gz".to_string(),
                 browser_download_url: "https://example.com/app1.tar.gz".to_string(),
                 size: 1024,
             },
             Asset {
+                id: 1,
                 name: "app-win-x86_64.zip".to_string(),
                 browser_download_url: "https://example.com/app2.zip".to_string(),
                 size: 2048,
             },
             Asset {
+                id: 1,
                 name: "app-linux-amd64.tar.gz".to_string(),
                 browser_download_url: "https://example.com/app3.tar.gz".to_string(),
                 size: 3072,
@@ -1199,11 +1219,13 @@ mod tests {
         // the format tie-break, so this is no longer an ambiguous match.
         let assets = vec![
             Asset {
+                id: 1,
                 name: "app-x86_64-linux.tar.gz".to_string(),
                 browser_download_url: "https://example.com/app1.tar.gz".to_string(),
                 size: 1024,
             },
             Asset {
+                id: 1,
                 name: "app-x86_64-linux.zip".to_string(),
                 browser_download_url: "https://example.com/app2.zip".to_string(),
                 size: 2048,
@@ -1238,11 +1260,13 @@ mod tests {
         ] {
             let assets = vec![
                 Asset {
+                    id: 1,
                     name: loser.to_string(),
                     browser_download_url: format!("https://example.com/{loser}"),
                     size: 1024,
                 },
                 Asset {
+                    id: 1,
                     name: "app-x86_64-linux.zip".to_string(),
                     browser_download_url: "https://example.com/app.zip".to_string(),
                     size: 2048,
@@ -1263,11 +1287,13 @@ mod tests {
     fn test_select_asset_prefers_zip_over_exe_on_windows() {
         let assets = vec![
             Asset {
+                id: 1,
                 name: "app-windows-x86_64.exe".to_string(),
                 browser_download_url: "https://example.com/app.exe".to_string(),
                 size: 1024,
             },
             Asset {
+                id: 1,
                 name: "app-windows-x86_64.zip".to_string(),
                 browser_download_url: "https://example.com/app.zip".to_string(),
                 size: 2048,
@@ -1286,11 +1312,13 @@ mod tests {
         // glibc zip = 3. The format tie-break must not promote the zip.
         let assets = vec![
             Asset {
+                id: 1,
                 name: "app-x86_64-linux-gnu.zip".to_string(),
                 browser_download_url: "https://example.com/app-gnu.zip".to_string(),
                 size: 1024,
             },
             Asset {
+                id: 1,
                 name: "app-x86_64-linux-musl.tar.gz".to_string(),
                 browser_download_url: "https://example.com/app-musl.tar.gz".to_string(),
                 size: 2048,
@@ -1309,11 +1337,13 @@ mod tests {
         // arch). The richer primary score wins despite the zip preference.
         let assets = vec![
             Asset {
+                id: 1,
                 name: "app-linux.zip".to_string(),
                 browser_download_url: "https://example.com/app.zip".to_string(),
                 size: 1024,
             },
             Asset {
+                id: 1,
                 name: "app-x86_64-linux.tar.gz".to_string(),
                 browser_download_url: "https://example.com/app.tar.gz".to_string(),
                 size: 2048,
@@ -1330,11 +1360,13 @@ mod tests {
     fn test_select_asset_non_zip_tie_stays_multiple() {
         let assets = vec![
             Asset {
+                id: 1,
                 name: "app-x86_64-linux.tar.gz".to_string(),
                 browser_download_url: "https://example.com/app.tar.gz".to_string(),
                 size: 1024,
             },
             Asset {
+                id: 1,
                 name: "app-x86_64-linux.tar.xz".to_string(),
                 browser_download_url: "https://example.com/app.tar.xz".to_string(),
                 size: 2048,
@@ -1352,11 +1384,13 @@ mod tests {
     fn test_select_asset_two_zips_stay_multiple() {
         let assets = vec![
             Asset {
+                id: 1,
                 name: "app-x86_64-linux.zip".to_string(),
                 browser_download_url: "https://example.com/app1.zip".to_string(),
                 size: 1024,
             },
             Asset {
+                id: 1,
                 name: "app-amd64-linux.zip".to_string(),
                 browser_download_url: "https://example.com/app2.zip".to_string(),
                 size: 2048,
@@ -1374,11 +1408,13 @@ mod tests {
     fn test_sort_by_score_places_zip_first_on_tie() {
         let assets = [
             Asset {
+                id: 1,
                 name: "app-x86_64-linux.tar.gz".to_string(),
                 browser_download_url: "https://example.com/app.tar.gz".to_string(),
                 size: 1024,
             },
             Asset {
+                id: 1,
                 name: "app-x86_64-linux.zip".to_string(),
                 browser_download_url: "https://example.com/app.zip".to_string(),
                 size: 2048,
@@ -1396,11 +1432,13 @@ mod tests {
     fn test_select_asset_prefers_linux_amd64_over_linux() {
         let assets = vec![
             Asset {
+                id: 1,
                 name: "golangci-lint-2.12.2-linux.tar.gz".to_string(),
                 browser_download_url: "https://example.com/linux.tar.gz".to_string(),
                 size: 1024,
             },
             Asset {
+                id: 1,
                 name: "golangci-lint-2.12.2-linux-amd64.tar.gz".to_string(),
                 browser_download_url: "https://example.com/linux-amd64.tar.gz".to_string(),
                 size: 2048,
@@ -1420,11 +1458,13 @@ mod tests {
     fn test_select_asset_prefers_windows_amd64_over_windows() {
         let assets = vec![
             Asset {
+                id: 1,
                 name: "golangci-lint-2.12.2-windows.zip".to_string(),
                 browser_download_url: "https://example.com/windows.zip".to_string(),
                 size: 1024,
             },
             Asset {
+                id: 1,
                 name: "golangci-lint-2.12.2-windows-amd64.zip".to_string(),
                 browser_download_url: "https://example.com/windows-amd64.zip".to_string(),
                 size: 2048,
@@ -1444,11 +1484,13 @@ mod tests {
     fn test_select_asset_prefers_win64_over_windows() {
         let assets = vec![
             Asset {
+                id: 1,
                 name: "golangci-lint-2.12.2-windows.zip".to_string(),
                 browser_download_url: "https://example.com/windows.zip".to_string(),
                 size: 1024,
             },
             Asset {
+                id: 1,
                 name: "golangci-lint-2.12.2-win64.zip".to_string(),
                 browser_download_url: "https://example.com/win64.zip".to_string(),
                 size: 2048,
@@ -1468,11 +1510,13 @@ mod tests {
     fn test_select_asset_darwin_not_matched_to_windows() {
         let assets = vec![
             Asset {
+                id: 1,
                 name: "app-x86_64-apple-darwin.tar.gz".to_string(),
                 browser_download_url: "https://example.com/app-darwin.tar.gz".to_string(),
                 size: 1024,
             },
             Asset {
+                id: 1,
                 name: "app-aarch64-darwin.tar.gz".to_string(),
                 browser_download_url: "https://example.com/app-arm-darwin.tar.gz".to_string(),
                 size: 2048,
@@ -1489,6 +1533,7 @@ mod tests {
     #[test]
     fn test_select_asset_darwin_with_win_alias_not_matched() {
         let assets = vec![Asset {
+            id: 1,
             name: "app-x86_64-darwin.zip".to_string(),
             browser_download_url: "https://example.com/app.zip".to_string(),
             size: 1024,
@@ -1598,6 +1643,7 @@ mod tests {
     #[test]
     fn test_select_asset_windows_variant_win() {
         let assets = vec![Asset {
+            id: 1,
             name: "app-win-x86_64.zip".to_string(),
             browser_download_url: "https://example.com/app.zip".to_string(),
             size: 1024,
@@ -1613,6 +1659,7 @@ mod tests {
     #[test]
     fn test_select_asset_windows_variant_win32() {
         let assets = vec![Asset {
+            id: 1,
             name: "app-win32-x86_64.exe".to_string(),
             browser_download_url: "https://example.com/app.exe".to_string(),
             size: 1024,
@@ -1628,6 +1675,7 @@ mod tests {
     #[test]
     fn test_select_asset_windows_variant_win64() {
         let assets = vec![Asset {
+            id: 1,
             name: "app-win64-x86_64.zip".to_string(),
             browser_download_url: "https://example.com/app.zip".to_string(),
             size: 1024,
@@ -1644,16 +1692,19 @@ mod tests {
     fn test_select_asset_windows_mixed_patterns() {
         let assets = vec![
             Asset {
+                id: 1,
                 name: "app-win-x86_64.zip".to_string(),
                 browser_download_url: "https://example.com/app1.zip".to_string(),
                 size: 1024,
             },
             Asset {
+                id: 1,
                 name: "app-win32-x86_64.exe".to_string(),
                 browser_download_url: "https://example.com/app2.exe".to_string(),
                 size: 2048,
             },
             Asset {
+                id: 1,
                 name: "app-win64-x86_64.zip".to_string(),
                 browser_download_url: "https://example.com/app3.zip".to_string(),
                 size: 3072,
@@ -1696,6 +1747,7 @@ mod tests {
     #[test]
     fn test_select_asset_single_match_auto_selected() {
         let assets = vec![Asset {
+            id: 1,
             name: "app-linux-x86_64.tar.gz".to_string(),
             browser_download_url: "https://example.com/app.tar.gz".to_string(),
             size: 1024,
@@ -1712,11 +1764,13 @@ mod tests {
     fn test_select_asset_windows_win64_preferred_over_win32() {
         let assets = vec![
             Asset {
+                id: 1,
                 name: "upx-4.2.4-win32.zip".to_string(),
                 browser_download_url: "https://example.com/upx32.zip".to_string(),
                 size: 1024,
             },
             Asset {
+                id: 1,
                 name: "upx-4.2.4-win64.zip".to_string(),
                 browser_download_url: "https://example.com/upx64.zip".to_string(),
                 size: 2048,
@@ -1733,6 +1787,7 @@ mod tests {
     #[test]
     fn test_select_asset_windows_win32_fallback_when_only_win32() {
         let assets = vec![Asset {
+            id: 1,
             name: "upx-4.2.4-win32.zip".to_string(),
             browser_download_url: "https://example.com/upx32.zip".to_string(),
             size: 1024,
@@ -1748,6 +1803,7 @@ mod tests {
     #[test]
     fn test_select_asset_windows_win64_without_arch_string() {
         let assets = vec![Asset {
+            id: 1,
             name: "upx-4.2.4-win64.zip".to_string(),
             browser_download_url: "https://example.com/upx.zip".to_string(),
             size: 1024,
@@ -1822,6 +1878,7 @@ mod tests {
     #[test]
     fn test_select_asset_no_arch_assumes_x86_64_linux() {
         let assets = vec![Asset {
+            id: 1,
             name: "app-linux.tar.gz".to_string(),
             browser_download_url: "https://example.com/app.tar.gz".to_string(),
             size: 1024,
@@ -1836,6 +1893,7 @@ mod tests {
     #[test]
     fn test_select_asset_no_arch_does_not_match_aarch64_linux() {
         let assets = vec![Asset {
+            id: 1,
             name: "app-linux.tar.gz".to_string(),
             browser_download_url: "https://example.com/app.tar.gz".to_string(),
             size: 1024,
@@ -1847,6 +1905,7 @@ mod tests {
     #[test]
     fn test_select_asset_no_arch_assumes_aarch64_macos() {
         let assets = vec![Asset {
+            id: 1,
             name: "app-macos.tar.gz".to_string(),
             browser_download_url: "https://example.com/app.tar.gz".to_string(),
             size: 1024,
@@ -1861,6 +1920,7 @@ mod tests {
     #[test]
     fn test_select_asset_no_arch_does_not_match_x86_64_macos() {
         let assets = vec![Asset {
+            id: 1,
             name: "app-macos.tar.gz".to_string(),
             browser_download_url: "https://example.com/app.tar.gz".to_string(),
             size: 1024,
@@ -1875,6 +1935,7 @@ mod tests {
     #[test]
     fn test_select_asset_no_arch_assumes_x86_64_windows() {
         let assets = vec![Asset {
+            id: 1,
             name: "app-win.zip".to_string(),
             browser_download_url: "https://example.com/app.zip".to_string(),
             size: 1024,
@@ -1890,11 +1951,13 @@ mod tests {
     fn test_select_asset_explicit_arch_preferred_over_implicit() {
         let assets = vec![
             Asset {
+                id: 1,
                 name: "app-linux-x86_64.tar.gz".to_string(),
                 browser_download_url: "https://example.com/app-x86_64.tar.gz".to_string(),
                 size: 2048,
             },
             Asset {
+                id: 1,
                 name: "app-linux.tar.gz".to_string(),
                 browser_download_url: "https://example.com/app-noarch.tar.gz".to_string(),
                 size: 1024,
@@ -1910,6 +1973,7 @@ mod tests {
     #[test]
     fn test_select_asset_no_arch_i386_not_matched_as_x86_64() {
         let assets = vec![Asset {
+            id: 1,
             name: "app-linux-i386.tar.gz".to_string(),
             browser_download_url: "https://example.com/app-i386.tar.gz".to_string(),
             size: 1024,
@@ -1924,6 +1988,7 @@ mod tests {
     #[test]
     fn test_select_asset_no_arch_win32_alias_matches() {
         let assets = vec![Asset {
+            id: 1,
             name: "app-win.zip".to_string(),
             browser_download_url: "https://example.com/app-zip.zip".to_string(),
             size: 1024,
@@ -1938,6 +2003,7 @@ mod tests {
     #[test]
     fn test_select_asset_no_arch_darwin_exclusion_still_applies() {
         let assets = vec![Asset {
+            id: 1,
             name: "app-darwin.tar.gz".to_string(),
             browser_download_url: "https://example.com/app.tar.gz".to_string(),
             size: 1024,
@@ -2042,16 +2108,19 @@ mod tests {
     fn test_find_asset_filters_non_binary_assets_by_default() {
         let assets = vec![
             Asset {
+                id: 1,
                 name: "app-linux-x86_64.tar.gz".to_string(),
                 browser_download_url: "https://example.com/app.tar.gz".to_string(),
                 size: 1024,
             },
             Asset {
+                id: 1,
                 name: "checksums.txt".to_string(),
                 browser_download_url: "https://example.com/checksums.txt".to_string(),
                 size: 64,
             },
             Asset {
+                id: 1,
                 name: "app-linux-x86_64.tar.gz.sha256".to_string(),
                 browser_download_url: "https://example.com/app.sha256".to_string(),
                 size: 64,
@@ -2076,16 +2145,19 @@ mod tests {
         // linux + x86_64 → it now matches OS/arch and yields Multiple.
         let assets = vec![
             Asset {
+                id: 1,
                 name: "app-linux-x86_64.tar.gz".to_string(),
                 browser_download_url: "https://example.com/app.tar.gz".to_string(),
                 size: 1024,
             },
             Asset {
+                id: 1,
                 name: "checksums.txt".to_string(),
                 browser_download_url: "https://example.com/checksums.txt".to_string(),
                 size: 64,
             },
             Asset {
+                id: 1,
                 name: "app-linux-x86_64.tar.gz.sha256".to_string(),
                 browser_download_url: "https://example.com/app.sha256".to_string(),
                 size: 64,
@@ -2106,6 +2178,7 @@ mod tests {
     #[test]
     fn test_find_asset_dmg_blocked_by_default() {
         let assets = vec![Asset {
+            id: 1,
             name: "app-linux-x86_64.dmg".to_string(),
             browser_download_url: "https://example.com/app.dmg".to_string(),
             size: 1024,
@@ -2119,6 +2192,7 @@ mod tests {
     #[test]
     fn test_find_asset_dmg_allowed_with_no_ext_filter() {
         let assets = vec![Asset {
+            id: 1,
             name: "app-linux-x86_64.dmg".to_string(),
             browser_download_url: "https://example.com/app.dmg".to_string(),
             size: 1024,
@@ -2136,6 +2210,7 @@ mod tests {
         // but the filter must not exclude them based on extension.
         for name in ["app-1.2.3", "cli-rc1", "myapp-v2.0.0-linux-x86_64"] {
             let assets = vec![Asset {
+                id: 1,
                 name: name.to_string(),
                 browser_download_url: format!("https://example.com/{name}"),
                 size: 1024,
@@ -2150,6 +2225,7 @@ mod tests {
     #[test]
     fn test_select_asset_with_default_filter_does_not_match_dmg() {
         let assets = vec![Asset {
+            id: 1,
             name: "app-linux-x86_64.dmg".to_string(),
             browser_download_url: "https://example.com/app.dmg".to_string(),
             size: 1024,
@@ -2163,6 +2239,7 @@ mod tests {
     #[test]
     fn test_select_asset_with_no_ext_filter_matches_dmg() {
         let assets = vec![Asset {
+            id: 1,
             name: "app-linux-x86_64.dmg".to_string(),
             browser_download_url: "https://example.com/app.dmg".to_string(),
             size: 1024,
@@ -2180,11 +2257,13 @@ mod tests {
     fn test_select_asset_default_multiple_returns_selection() {
         let assets = vec![
             Asset {
+                id: 1,
                 name: "app-linux-x86_64.tar.gz".to_string(),
                 browser_download_url: "https://example.com/app1.tar.gz".to_string(),
                 size: 1024,
             },
             Asset {
+                id: 1,
                 name: "app-linux-amd64.tar.gz".to_string(),
                 browser_download_url: "https://example.com/app2.tar.gz".to_string(),
                 size: 2048,
@@ -2202,6 +2281,7 @@ mod tests {
     #[test]
     fn test_select_asset_filtered_requires_terminal() {
         let assets = vec![Asset {
+            id: 1,
             name: "app-linux-x86_64.tar.gz".to_string(),
             browser_download_url: "https://example.com/app.tar.gz".to_string(),
             size: 1024,
@@ -2257,6 +2337,7 @@ mod tests {
         ]
         .into_iter()
         .map(|name| Asset {
+            id: 1,
             name: name.to_string(),
             browser_download_url: format!(
                 "https://github.com/sharkdp/fd/releases/download/v10.4.2/{name}"
@@ -2303,6 +2384,7 @@ mod tests {
     #[test]
     fn test_fd_arm_gnueabihf_alone_not_selected_for_x86_64() {
         let assets = vec![Asset {
+            id: 1,
             name: "fd-v10.4.2-arm-unknown-linux-gnueabihf.tar.gz".to_string(),
             browser_download_url: "https://example.com/fd-arm.tar.gz".to_string(),
             size: 1024,
@@ -2319,6 +2401,7 @@ mod tests {
     #[test]
     fn test_fd_arm_musleabihf_alone_not_selected_for_x86_64() {
         let assets = vec![Asset {
+            id: 1,
             name: "fd-v10.4.2-arm-unknown-linux-musleabihf.tar.gz".to_string(),
             browser_download_url: "https://example.com/fd-arm-musl.tar.gz".to_string(),
             size: 1024,
@@ -2336,6 +2419,7 @@ mod tests {
     fn test_fd_arm_asset_not_selected_for_aarch64_either() {
         // 32-bit ARM (arm-*) is a different architecture than 64-bit aarch64.
         let assets = vec![Asset {
+            id: 1,
             name: "fd-v10.4.2-arm-unknown-linux-gnueabihf.tar.gz".to_string(),
             browser_download_url: "https://example.com/fd-arm.tar.gz".to_string(),
             size: 1024,
@@ -2374,6 +2458,7 @@ mod tests {
 
     fn asset(name: &str) -> Asset {
         Asset {
+            id: 1,
             name: name.to_string(),
             browser_download_url: format!("https://example.com/{name}"),
             size: 1024,

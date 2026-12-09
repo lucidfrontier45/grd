@@ -51,6 +51,7 @@ pub struct Release {
 
 #[derive(Deserialize, Debug, Clone)]
 pub struct Asset {
+    pub id: u64,
     pub name: String,
     pub browser_download_url: String,
     pub size: u64,
@@ -571,6 +572,7 @@ mod tests {
     #[test]
     fn test_asset_size_display() {
         let asset = Asset {
+            id: 1,
             name: "test.tar.gz".to_string(),
             browser_download_url: "https://example.com/test.tar.gz".to_string(),
             size: 1024 * 1024,
@@ -593,6 +595,7 @@ mod tests {
     #[test]
     fn test_asset_clone() {
         let asset = Asset {
+            id: 1,
             name: "test.zip".to_string(),
             browser_download_url: "https://example.com/test.zip".to_string(),
             size: 500,

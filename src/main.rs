@@ -523,8 +523,8 @@ fn install_release(
     Ok(())
 }
 
-/// Download the asset and extract it into `dest`, returning the output
-/// filename.
+/// Download the asset (or reuse the raw cache) and extract it into `dest`,
+/// returning the output filename.
 fn download_and_extract(
     args: &Args,
     agent: &Agent,
@@ -534,9 +534,9 @@ fn download_and_extract(
     lookup_name: &str,
     out_name: &str,
 ) -> Result<String> {
-    let source = download::download_asset(agent, asset, args.memory_limit)?;
+    let cached = download::download_asset(agent, asset, args.force)?;
     extract::extract_and_save(
-        source,
+        &cached,
         &asset.name,
         lookup_name,
         out_name,

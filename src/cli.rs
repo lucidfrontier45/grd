@@ -42,9 +42,6 @@ pub struct Args {
     #[arg(long = "no-ext-filter")]
     pub no_ext_filter: bool,
 
-    #[arg(short = 'm', long = "memory-limit", default_value = "104857600")]
-    pub memory_limit: u64,
-
     #[arg(long)]
     pub force: bool,
 

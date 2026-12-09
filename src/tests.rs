@@ -10,7 +10,7 @@ use crate::{
     asset::{Selection, find_asset},
     cli::{Args, Command},
     config::{configure_agent, get_auth_token, resolve_auth_token},
-    download::{DownloadSource, download_asset},
+    download::download_asset,
     extract::extract_and_save,
     github::fetch_release_info,
     naming,
@@ -66,8 +66,7 @@ fn test_fetch_upgrade_release_reports_missing_family_within_scan_window() {
         Some("grd-test-9.9.9"),
         5,
     )
-    .err()
-    .expect("family 'grd-test-9' has no releases");
+    .expect_err("family 'grd-test-9' has no releases");
     let msg = err.to_string();
     assert!(msg.contains("stable_scan_limit"), "got: {msg}");
     assert!(msg.contains("grd-test-9"), "got: {msg}");
@@ -137,10 +136,8 @@ fn test_integration_download_extract_save() {
         }
     };
 
-    let memory_limit = 10 * 1024 * 1024;
-
     dbg!(&asset);
-    let source = download_asset(&agent, &asset, memory_limit).unwrap();
+    let source = download_asset(&agent, &asset, false).unwrap();
 
     let temp_dir = TempDir::new().unwrap();
     let dest_dir = temp_dir.path();
@@ -148,7 +145,7 @@ fn test_integration_download_extract_save() {
     // The lookup name decides: `rg` on unix, `rg.exe` on Windows.
     let out_name = if cfg!(windows) { "rg.exe" } else { "rg" };
     let result = extract_and_save(
-        source,
+        &source,
         &asset.name,
         "rg",
         out_name,
@@ -183,8 +180,7 @@ fn test_integration_download_extract_save_renamed() {
         }
     };
 
-    let memory_limit = 10 * 1024 * 1024;
-    let source = download_asset(&agent, &asset, memory_limit).unwrap();
+    let source = download_asset(&agent, &asset, false).unwrap();
 
     let temp_dir = TempDir::new().unwrap();
     let dest_dir = temp_dir.path();
@@ -195,7 +191,7 @@ fn test_integration_download_extract_save_renamed() {
         "rg-renamed"
     };
     let result = extract_and_save(
-        source,
+        &source,
         &asset.name,
         "rg",
         out_name,
@@ -230,17 +226,27 @@ fn zip_with_entry(entry: &str, content: &[u8]) -> Vec<u8> {
     buf.into_inner()
 }
 
+/// Write `bytes` to a temporary file that lives for the test.
+fn write_asset(bytes: impl Into<Vec<u8>>) -> tempfile::NamedTempFile {
+    use std::io::Write;
+
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(&bytes.into()).unwrap();
+    file.flush().unwrap();
+    file
+}
+
 /// Regression: with the default lookup name (the repo basename `a`) and no
 /// `--bin-name`, a Windows target must find `a.exe` in the archive and write
 /// it under the lookup name.
 #[test]
 fn test_default_lookup_finds_exe_in_zip_on_windows_target() {
-    let source = DownloadSource::Memory(zip_with_entry("a-0.1/a.exe", b"binary-bytes"));
+    let source = write_asset(zip_with_entry("a-0.1/a.exe", b"binary-bytes"));
     let dir = TempDir::new().unwrap();
     let dest = dir.path();
 
     let written = extract_and_save(
-        source,
+        source.path(),
         "a.zip",
         "a",
         "a.exe",
@@ -259,12 +265,12 @@ fn test_default_lookup_finds_exe_in_zip_on_windows_target() {
 #[test]
 fn test_bin_name_matches_platform_suffix() {
     let source =
-        DownloadSource::Memory(zip_with_entry("app-1.0/app-bin-linux-x64", b"binary-bytes"));
+        write_asset(zip_with_entry("app-1.0/app-bin-linux-x64", b"binary-bytes"));
     let dir = TempDir::new().unwrap();
     let dest = dir.path();
 
     let written = extract_and_save(
-        source,
+        source.path(),
         "app.zip",
         "app-bin",
         "app-bin",
@@ -284,7 +290,7 @@ fn test_bin_name_matches_platform_suffix() {
 /// The same on a Windows target, where the installed name carries `.exe`.
 #[test]
 fn test_bin_name_matches_platform_suffix_on_windows() {
-    let source = DownloadSource::Memory(zip_with_entry(
+    let source = write_asset(zip_with_entry(
         "app-1.0/app-bin-windows-x64.exe",
         b"binary-bytes",
     ));
@@ -292,7 +298,7 @@ fn test_bin_name_matches_platform_suffix_on_windows() {
     let dest = dir.path();
 
     let written = extract_and_save(
-        source,
+        source.path(),
         "app.zip",
         "app-bin",
         "app-bin.exe",
@@ -313,11 +319,11 @@ fn test_bin_name_matches_platform_suffix_on_windows() {
 /// `a.exe` when looking up `a`.
 #[test]
 fn test_default_lookup_ignores_exe_in_zip_off_windows_target() {
-    let source = DownloadSource::Memory(zip_with_entry("a-0.1/a.exe", b"binary-bytes"));
+    let source = write_asset(zip_with_entry("a-0.1/a.exe", b"binary-bytes"));
     let dir = TempDir::new().unwrap();
 
     let result = extract_and_save(
-        source,
+        source.path(),
         "a.zip",
         "a",
         "a",

@@ -1,4 +1,5 @@
 pub mod asset;
+pub mod cache;
 pub mod cli;
 pub mod config;
 pub mod download;
@@ -25,5 +26,7 @@ pub(crate) fn confirm_upgrade_impl(
     input.read_line(&mut line).is_ok() && matches!(line.trim(), "y" | "Y")
 }
 
+#[cfg(test)]
+mod cache_tests;
 #[cfg(test)]
 mod tests;
