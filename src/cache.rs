@@ -319,9 +319,12 @@ mod tests {
     #[test]
     fn test_at_trusts_a_private_temp_dir() {
         let dir = tempfile::TempDir::new().unwrap();
-        let cache = Cache::at(dir.path().to_path_buf());
+        // A TempDir root inherits the umask; use a child that Cache::at makes
+        // owner-only, so the assertion holds on every platform.
+        let cache_dir = dir.path().join("cache");
+        let cache = Cache::at(cache_dir.clone());
         assert!(cache.is_trusted());
-        assert_eq!(cache.dir(), dir.path());
+        assert_eq!(cache.dir(), cache_dir.as_path());
     }
 
     #[test]

@@ -139,7 +139,8 @@ fn test_integration_download_extract_save() {
 
     dbg!(&asset);
     let cache_dir = TempDir::new().unwrap();
-    let cache = Cache::at(cache_dir.path().to_path_buf());
+    let cache = Cache::at(cache_dir.path().join("cache"));
+    assert!(cache.is_trusted(), "test fixture cache must be trusted");
     let source = download_asset(&agent, &asset, &cache, false).unwrap();
 
     let temp_dir = TempDir::new().unwrap();
@@ -184,7 +185,8 @@ fn test_integration_download_extract_save_renamed() {
     };
 
     let cache_dir = TempDir::new().unwrap();
-    let cache = Cache::at(cache_dir.path().to_path_buf());
+    let cache = Cache::at(cache_dir.path().join("cache"));
+    assert!(cache.is_trusted(), "test fixture cache must be trusted");
     let source = download_asset(&agent, &asset, &cache, false).unwrap();
 
     let temp_dir = TempDir::new().unwrap();

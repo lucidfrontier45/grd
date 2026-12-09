@@ -171,8 +171,14 @@ fn extract(cached: &Path, name: &str, out_name: &str, dest: &Path, no_decompress
 }
 
 /// A private cache directory backed by a fresh `TempDir`.
+///
+/// `TempDir` roots inherit the umask and may not be owner-only, so create the
+/// cache as a child that `Cache::at` makes private (0700). Assert it is trusted
+/// so a setup regression fails loudly instead of silently disabling caching.
 fn test_cache(dir: &TempDir) -> Cache {
-    Cache::at(dir.path().to_path_buf())
+    let cache = Cache::at(dir.path().join("cache"));
+    assert!(cache.is_trusted(), "test fixture cache must be trusted");
+    cache
 }
 
 #[test]
