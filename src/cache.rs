@@ -296,12 +296,14 @@ fn user_id() -> u32 {
 fn verify_parent_chain(dir: &Path) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
 
+    let uid = user_id();
     for path in dir.ancestors() {
         let metadata = fs::symlink_metadata(path)?;
+        let owner = metadata.uid();
         // Trusted owners and sticky semantics allow /tmp, but not an ordinary
         // group/world-writable parent that can replace a private child.
         if !metadata.is_dir()
-            || !matches!(metadata.uid(), 0) && metadata.uid() != user_id()
+            || owner != 0 && owner != uid
             || metadata.mode() & 0o022 != 0 && metadata.mode() & 0o1000 == 0
         {
             return Err(invalid("cache parent can be replaced by another user"));
@@ -429,7 +431,7 @@ mod tests {
         // A permissive umask must not leak through to the created directory.
         let dir = create_private_dir_in(base.path()).unwrap();
 
-        assert!(dir.starts_with(base.path()));
+        assert!(dir.starts_with(base.path().canonicalize().expect("fixture root exists")));
         let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700, "shared-root cache dir must be owner-only");
     }
