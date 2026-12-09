@@ -17,12 +17,18 @@
 //! When it cannot be trusted, downloads go to a private temporary file that is
 //! never cached, and an existing entry is never reused.
 
-use std::{env, fs, io, path::PathBuf};
+use std::{
+    env, fs, io,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result};
 use tempfile::NamedTempFile;
 
 use crate::{github::Asset, state::State};
+
+#[cfg(windows)]
+mod windows;
 
 /// Environment variable overriding the cache directory. Resolved once at
 /// startup (see [`Cache::resolve`]); tests pass a directory directly instead.
@@ -46,14 +52,18 @@ impl Cache {
     /// Used for the `GRD_CACHE_DIR` override and by tests. The directory is
     /// created if missing and trusted only if it passes the private checks.
     pub fn at(dir: PathBuf) -> Self {
-        let trusted = prepare_private_dir(&dir).is_ok();
-        if !trusted {
-            eprintln!(
-                "Warning: cache directory {:?} is not private; caching disabled",
-                dir
-            );
+        match prepare_private_dir(&dir) {
+            Ok(dir) => Self { dir, trusted: true },
+            Err(e) => {
+                eprintln!(
+                    "Warning: cache directory {dir:?} is not private ({e}); caching disabled"
+                );
+                Self {
+                    dir,
+                    trusted: false,
+                }
+            }
         }
-        Self { dir, trusted }
     }
 
     /// A cache that never stores anything: downloads go to a private temporary
@@ -83,8 +93,8 @@ impl Cache {
         // A shared temp root: reuse a recorded private directory if it still
         // checks out, otherwise create one and record it in the user state.
         let base = env::temp_dir();
-        if let Some(dir) = state.get_cache_dir().map(PathBuf::from)
-            && verify_private_dir(&dir).is_ok()
+        if let Some(path) = state.get_cache_dir()
+            && let Ok(dir) = verify_private_dir(Path::new(path))
         {
             return Self { dir, trusted: true };
         }
@@ -143,26 +153,46 @@ impl Cache {
         {
             return None;
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.uid() != user_id() || metadata.mode() & 0o022 != 0 {
+                return None;
+            }
+        }
+        #[cfg(windows)]
+        windows::verify_entry(&path, &metadata).ok()?;
         Some(path)
     }
 
     /// A staging file for a download.
     ///
     /// A trusted cache stages inside the cache directory, so publishing is an
-    /// atomic rename within one filesystem. An untrusted cache stages in the
-    /// private OS temp directory and is never published.
-    pub fn staging_file(&self) -> Result<NamedTempFile> {
-        if self.trusted {
-            prepare_private_dir(&self.dir).context("Failed to prepare the cache directory")?;
-            NamedTempFile::new_in(&self.dir).context("Failed to create a staging file")
-        } else {
-            NamedTempFile::new().context("Failed to create a staging file")
+    /// atomic rename within one filesystem. If the location or the new file
+    /// cannot be verified, the caller downloads to an anonymous file instead.
+    pub(crate) fn staging_file(&self) -> Option<NamedTempFile> {
+        if !self.trusted {
+            return None;
+        }
+        let stage = || -> io::Result<NamedTempFile> {
+            verify_private_dir(&self.dir)?;
+            let file = NamedTempFile::new_in(&self.dir)?;
+            #[cfg(windows)]
+            windows::verify_entry(file.path(), &file.as_file().metadata()?)?;
+            Ok(file)
+        };
+        match stage() {
+            Ok(file) => Some(file),
+            Err(e) => {
+                eprintln!("Warning: cannot stage asset in the cache ({e}); using a temporary file");
+                None
+            }
         }
     }
 
     /// Publish a completed, size-checked download, atomically replacing any
     /// existing entry. Only valid for a trusted cache.
-    pub fn publish(&self, staging: NamedTempFile, asset_id: u64) -> Result<PathBuf> {
+    pub(crate) fn publish(&self, staging: NamedTempFile, asset_id: u64) -> Result<PathBuf> {
         let final_path = self.cached_path(asset_id);
         staging
             .persist(&final_path)
@@ -174,23 +204,14 @@ impl Cache {
 /// The per-user private temp root, when the platform provides one.
 #[cfg(unix)]
 fn private_temp_root() -> Option<PathBuf> {
-    if let Some(dir) = env::var_os("XDG_RUNTIME_DIR") {
-        let dir = PathBuf::from(dir);
-        if verify_private_dir(&dir).is_ok() {
-            return Some(dir);
-        }
-    }
-    let temp = env::temp_dir();
-    verify_private_dir(&temp).is_ok().then_some(temp)
+    env::var_os("XDG_RUNTIME_DIR")
+        .and_then(|dir| verify_private_dir(Path::new(&dir)).ok())
+        .or_else(|| verify_private_dir(&env::temp_dir()).ok())
 }
 
-/// On Windows the OS temp directory is per-user, but only when it actually
-/// lives inside the user profile (`%LOCALAPPDATA%` / `%USERPROFILE%`). A temp
-/// path pointing elsewhere is not trusted, so caching is disabled for it.
 #[cfg(windows)]
 fn private_temp_root() -> Option<PathBuf> {
-    let temp = env::temp_dir();
-    verify_private_dir(&temp).ok().map(|_| temp)
+    verify_private_dir(&env::temp_dir()).ok()
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -198,98 +219,105 @@ fn private_temp_root() -> Option<PathBuf> {
     Some(env::temp_dir())
 }
 
-/// Create `dir` (recursively) with owner-only permissions where supported.
-fn create_private_dir(dir: &std::path::Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        builder.create(dir)
-    }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(dir)
-    }
-}
-
 /// Create the directory if needed, then verify it is private.
-fn prepare_private_dir(dir: &std::path::Path) -> io::Result<()> {
-    let existed = fs::symlink_metadata(dir).is_ok();
-    create_private_dir(dir)?;
-    // `DirBuilder::mode` may not reach the final component on every platform;
-    // tighten a directory we just created explicitly.
-    if !existed {
-        #[cfg(unix)]
-        set_dir_mode(dir, 0o700)?;
+fn prepare_private_dir(dir: &Path) -> io::Result<PathBuf> {
+    if !matches!(fs::symlink_metadata(dir), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+        return verify_private_dir(dir);
     }
-    verify_private_dir(dir)
+    let name = dir
+        .file_name()
+        .ok_or_else(|| invalid("cache path has no final component"))?;
+    let parent = dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = if parent.exists() {
+        parent.canonicalize()?
+    } else {
+        prepare_private_dir(parent)?
+    };
+    verify_parent_chain(&parent)?;
+    let dir = parent.join(name);
+    match create_dir(&dir) {
+        Ok(()) => (),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e),
+    }
+    verify_private_dir(&dir)
 }
 
-/// Set the permission bits of a directory (Unix only).
 #[cfg(unix)]
-fn set_dir_mode(dir: &std::path::Path, mode: u32) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(dir, fs::Permissions::from_mode(mode))
+fn create_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(dir)
 }
 
-/// Verify a directory is safe to cache in.
-///
-/// Rejects symlinks and non-directories. On Unix, requires owner-only
-/// permissions and that the directory is owned by the current user (proven by
-/// creating a probe file and comparing ownership). On Windows, requires the
-/// directory to live inside the user profile, where the OS applies per-user
-/// ACLs. A probe file also confirms the directory is writable.
-fn verify_private_dir(dir: &std::path::Path) -> io::Result<()> {
+#[cfg(not(unix))]
+fn create_dir(dir: &Path) -> io::Result<()> {
+    fs::create_dir(dir)
+}
+
+/// Verify a directory and return the canonical path so subsequent I/O does
+/// not traverse the original aliases.
+fn verify_private_dir(dir: &Path) -> io::Result<PathBuf> {
     let metadata = fs::symlink_metadata(dir)?;
-    if metadata.file_type().is_symlink() {
-        return Err(invalid("cache path is a symlink"));
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(invalid("cache path is not a real directory"));
     }
-    if !metadata.is_dir() {
-        return Err(invalid("cache path is not a directory"));
-    }
+    #[cfg(windows)]
+    windows::reject_reparse_point(&metadata)?;
+    let dir = dir.canonicalize()?;
+    verify_parent_chain(
+        dir.parent()
+            .ok_or_else(|| invalid("cannot cache at a filesystem root"))?,
+    )?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if metadata.mode() & 0o077 != 0 {
-            return Err(invalid("cache directory is not private"));
+        let metadata = fs::symlink_metadata(&dir)?;
+        if !metadata.is_dir() || metadata.uid() != user_id() || metadata.mode() & 0o077 != 0 {
+            return Err(invalid(
+                "cache directory must be private and owned by the current user",
+            ));
         }
     }
     #[cfg(windows)]
-    verify_inside_user_profile(dir)?;
+    windows::verify_entry(&dir, &fs::symlink_metadata(&dir)?)?;
+    Ok(dir)
+}
 
-    let probe = NamedTempFile::new_in(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let probe_uid = probe.as_file().metadata()?.uid();
-        if probe_uid != metadata.uid() {
-            probe.close().ok();
-            return Err(invalid("cache directory is not owned by the current user"));
+#[cfg(unix)]
+fn user_id() -> u32 {
+    // SAFETY: geteuid takes no arguments and has no caller invariants.
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(unix)]
+fn verify_parent_chain(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    for path in dir.ancestors() {
+        let metadata = fs::symlink_metadata(path)?;
+        // Trusted owners and sticky semantics allow /tmp, but not an ordinary
+        // group/world-writable parent that can replace a private child.
+        if !metadata.is_dir()
+            || !matches!(metadata.uid(), 0) && metadata.uid() != user_id()
+            || metadata.mode() & 0o022 != 0 && metadata.mode() & 0o1000 == 0
+        {
+            return Err(invalid("cache parent can be replaced by another user"));
         }
     }
-    probe.close()?;
     Ok(())
 }
 
-/// On Windows, establish that `dir` sits inside the per-user profile, where the
-/// OS applies per-user ACLs. A cache outside it is not trusted.
 #[cfg(windows)]
-fn verify_inside_user_profile(dir: &std::path::Path) -> io::Result<()> {
-    let dir = fs::canonicalize(dir)?;
-    let inside = ["LOCALAPPDATA", "USERPROFILE"]
-        .into_iter()
-        .filter_map(env::var_os)
-        .map(PathBuf::from)
-        .filter_map(|root| fs::canonicalize(root).ok())
-        .any(|root| dir.starts_with(root));
-    if inside {
-        Ok(())
-    } else {
-        Err(invalid(
-            "cache directory is not inside the per-user profile directory",
-        ))
-    }
+use windows::verify_parent_chain;
+
+#[cfg(not(any(unix, windows)))]
+fn verify_parent_chain(_dir: &Path) -> io::Result<()> {
+    Err(invalid(
+        "cache permissions cannot be verified on this platform",
+    ))
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -301,15 +329,19 @@ fn invalid(message: &str) -> io::Error {
 /// A random name under a shared temp root avoids colliding with a directory
 /// another user could pre-create. Its mode is forced to owner-only before it is
 /// trusted, so a permissive umask cannot leave it world-readable.
-fn create_private_dir_in(base: &std::path::Path) -> io::Result<PathBuf> {
-    let dir = tempfile::Builder::new()
-        .prefix(SHARED_DIR_PREFIX)
-        .tempdir_in(base)?;
-    let path = dir.keep();
+fn create_private_dir_in(base: &Path) -> io::Result<PathBuf> {
+    let base = base.canonicalize()?;
+    verify_parent_chain(&base)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(SHARED_DIR_PREFIX);
     #[cfg(unix)]
-    set_dir_mode(&path, 0o700)?;
-    verify_private_dir(&path)?;
-    Ok(path)
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let dir = builder.tempdir_in(base)?;
+    verify_private_dir(dir.path())?;
+    Ok(dir.keep())
 }
 
 #[cfg(test)]
@@ -318,18 +350,18 @@ mod tests {
 
     #[test]
     fn test_at_trusts_a_private_temp_dir() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::cache_workspace();
         // A TempDir root inherits the umask; use a child that Cache::at makes
         // owner-only, so the assertion holds on every platform.
         let cache_dir = dir.path().join("cache");
         let cache = Cache::at(cache_dir.clone());
         assert!(cache.is_trusted());
-        assert_eq!(cache.dir(), cache_dir.as_path());
+        assert_eq!(cache.dir(), cache_dir.canonicalize().expect("cache exists"));
     }
 
     #[test]
     fn test_create_private_dir_is_reused() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::cache_workspace();
         let nested = dir.path().join("cache");
         prepare_private_dir(&nested).unwrap();
         // A second call on the existing directory succeeds (idempotent).
@@ -367,6 +399,24 @@ mod tests {
         assert!(
             verify_private_dir(&path).is_err(),
             "group/other permissions must be rejected"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_cache_rejects_a_replaceable_parent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().expect("fixture root");
+        let parent = dir.path().join("parent");
+        fs::create_dir(&parent).expect("fixture parent");
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o777))
+            .expect("make parent writable");
+        let cache = Cache::at(parent.join("cache"));
+        assert!(!cache.is_trusted());
+        assert!(
+            !cache.dir().exists(),
+            "reject the parent before creating anything"
         );
     }
 

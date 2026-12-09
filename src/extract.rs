@@ -11,6 +11,7 @@ use zip::ZipArchive;
 
 use crate::{
     asset,
+    download::DownloadSource,
     naming::{Platform, base_name, is_windows, strip_exe_suffix},
 };
 
@@ -19,34 +20,38 @@ use crate::{
 /// The platform-suffix lookup needs a second pass over a tar archive when the
 /// binary is not found by an exact match, so the file is reopened instead of
 /// being consumed by the first pass.
-struct ArchiveSource<'a> {
-    path: &'a Path,
+enum ArchiveSource<'a> {
+    Path(&'a Path),
+    Download(&'a DownloadSource),
 }
 
 impl<'a> ArchiveSource<'a> {
+    #[cfg(test)]
     fn new(path: &'a Path) -> Self {
-        Self { path }
+        Self::Path(path)
+    }
+
+    fn open(&self) -> Result<File> {
+        match self {
+            Self::Path(path) => File::open(path),
+            Self::Download(source) => source.open(),
+        }
+        .context("Failed to open raw asset")
     }
 
     /// A fresh reader over the cached file.
     fn reader(&self) -> Result<Box<dyn Read + 'a>> {
-        Ok(Box::new(
-            File::open(self.path).context("Failed to open cached asset")?,
-        ))
+        Ok(Box::new(self.open()?))
     }
 
     /// A fresh buffered reader over the cached file.
     fn buf_reader(&self) -> Result<Box<dyn BufRead + 'a>> {
-        Ok(Box::new(io::BufReader::new(
-            File::open(self.path).context("Failed to open cached asset")?,
-        )))
+        Ok(Box::new(io::BufReader::new(self.open()?)))
     }
 
     /// A fresh seekable reader over the cached file.
     fn read_seek(&self) -> Result<Box<dyn ReadSeek + 'a>> {
-        Ok(Box::new(
-            File::open(self.path).context("Failed to open cached asset")?,
-        ))
+        Ok(Box::new(self.open()?))
     }
 }
 
@@ -173,9 +178,48 @@ pub fn extract_and_save(
     no_decompress: bool,
     platform: Platform<'_>,
 ) -> Result<String> {
-    fs::create_dir_all(dest_dir).context("Failed to create destination directory")?;
+    extract_source(
+        ArchiveSource::Path(source_path),
+        filename,
+        lookup_name,
+        out_name,
+        dest_dir,
+        no_decompress,
+        platform,
+    )
+}
 
-    let source = ArchiveSource::new(source_path);
+/// Install from a download, retaining its open handle if caching is disabled.
+pub fn install_download(
+    source: &DownloadSource,
+    filename: &str,
+    lookup_name: &str,
+    out_name: &str,
+    dest_dir: &Path,
+    no_decompress: bool,
+    platform: Platform<'_>,
+) -> Result<String> {
+    extract_source(
+        ArchiveSource::Download(source),
+        filename,
+        lookup_name,
+        out_name,
+        dest_dir,
+        no_decompress,
+        platform,
+    )
+}
+
+fn extract_source(
+    source: ArchiveSource<'_>,
+    filename: &str,
+    lookup_name: &str,
+    out_name: &str,
+    dest_dir: &Path,
+    no_decompress: bool,
+    platform: Platform<'_>,
+) -> Result<String> {
+    fs::create_dir_all(dest_dir).context("Failed to create destination directory")?;
 
     if no_decompress {
         save_raw(&source, out_name, dest_dir)?;
@@ -390,7 +434,9 @@ fn write_tar_entry<R: Read>(
 /// for a later install.
 fn save_raw(source: &ArchiveSource, target_bin_name: &str, dest_dir: &Path) -> Result<()> {
     let out_path = dest_dir.join(target_bin_name);
-    fs::copy(source.path, &out_path).context("Failed to copy cached asset")?;
+    let mut input = source.open()?;
+    let mut output = File::create(&out_path).context("Failed to create raw asset output")?;
+    io::copy(&mut input, &mut output).context("Failed to copy raw asset")?;
     #[cfg(unix)]
     set_permissions(&out_path)?;
     Ok(())

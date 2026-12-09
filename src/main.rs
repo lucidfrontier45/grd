@@ -282,8 +282,7 @@ fn cmd_list_platform() -> Result<()> {
 
 /// The install pipeline for the no-subcommand path.
 fn run_install(args: &Args) -> Result<()> {
-    // One load feeds the destination, the auth token and the cached tag;
-    // `install_release` reloads on its own after the download completes.
+    // One load feeds the destination, auth token, and cached release tag.
     let mut state = state::State::load();
     let dest = resolve_dest(args, &state)?;
     let (agent, repo) = prepare_request(args, state.get_github_pat())?;
@@ -325,7 +324,8 @@ fn run_install(args: &Args) -> Result<()> {
     let asset = pick_asset(args, &release, &os, &arch)?;
     println!("Selected asset: {}", asset.name);
 
-    install_release(
+    let mut state = state::State::load();
+    if let Some(out_file) = install_release(
         args,
         &agent,
         repo,
@@ -334,7 +334,20 @@ fn run_install(args: &Args) -> Result<()> {
         &asset,
         naming::Platform::new(&os, &arch),
         &cache,
-    )
+        &mut state,
+    )? {
+        // Preserve unrelated state changes made while the asset downloaded.
+        let installed = state
+            .remove_cached(repo)
+            .context("missing install record")?;
+        let mut latest = state::State::load();
+        latest.versions.insert(repo.to_owned(), installed);
+        latest
+            .save()
+            .context("binary installed but failed to record it in the state file")?;
+        println!("Successfully installed '{}' to {:?}", out_file, dest);
+    }
+    Ok(())
 }
 
 /// Destination directory: `--destination`, else the registered default, else
@@ -487,8 +500,8 @@ fn install_release(
     asset: &github::Asset,
     platform: naming::Platform<'_>,
     cache: &cache::Cache,
-) -> Result<()> {
-    let state = state::State::load();
+    state: &mut state::State,
+) -> Result<Option<String>> {
     let cached = state.get_cached(repo);
 
     let lookup_name = resolve_lookup_name(args, repo);
@@ -509,12 +522,13 @@ fn install_release(
     );
 
     if args.dry_run {
-        return dry_run_report(dest, repo, release, asset, &out_name, up_to_date);
+        dry_run_report(dest, repo, release, asset, &out_name, up_to_date)?;
+        return Ok(None);
     }
 
     if up_to_date {
         println!("Already at {} version {}", asset.name, release.tag_name);
-        return Ok(());
+        return Ok(None);
     }
 
     // Prompt for upgrade only when an install exists and the tag is not pinned.
@@ -522,7 +536,7 @@ fn install_release(
         && needs_upgrade_confirmation(args, &installed_path)
         && !confirm_upgrade_to(cached_tag, &release.tag_name)?
     {
-        return Ok(());
+        return Ok(None);
     }
 
     let out_file = download_and_extract(
@@ -536,7 +550,6 @@ fn install_release(
         &out_name,
     )?;
 
-    let mut state = state::State::load();
     state
         .record_install(&state::InstallRecord {
             repo,
@@ -548,14 +561,7 @@ fn install_release(
             raw: args.no_decompress,
         })
         .context("failed to record the install in the state file")?;
-    // The binary is already in place; still fail loudly so the user knows
-    // this install will not be tracked (and so will re-download next time).
-    state
-        .save()
-        .context("binary installed but failed to record it in the state file")?;
-
-    println!("Successfully installed '{}' to {:?}", out_file, dest);
-    Ok(())
+    Ok(Some(out_file))
 }
 
 /// Download the asset (or reuse the raw cache) and extract it into `dest`,
@@ -572,8 +578,8 @@ fn download_and_extract(
     out_name: &str,
 ) -> Result<String> {
     let source = download::download_asset(agent, asset, cache, args.force)?;
-    extract::extract_and_save(
-        source.path(),
+    extract::install_download(
+        &source,
         &asset.name,
         lookup_name,
         out_name,
@@ -686,8 +692,66 @@ fn dry_run_report(
 }
 
 #[cfg(test)]
+mod test_support;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_install_switches_to_raw_at_same_output_without_redownloading() {
+        use crate::test_support::{Fixture, cache_workspace, zip_with_entry};
+
+        let executable = b"binary bytes";
+        let zip = zip_with_entry("app", executable);
+        let http = Fixture::serve(zip.clone());
+        let asset = github::Asset {
+            id: 401,
+            name: "app-linux-x86_64.zip".into(),
+            size: zip.len() as u64,
+            browser_download_url: http.url(),
+        };
+        let release = github::Release {
+            tag_name: "v1.0.0".into(),
+            assets: vec![asset.clone()],
+            prerelease: false,
+            draft: false,
+        };
+        let workspace = cache_workspace();
+        let cache = cache::Cache::at(workspace.path().join("cache"));
+        assert!(cache.is_trusted(), "test fixture cache must be trusted");
+        let dest = workspace.path().join("bin");
+        let output = dest.join("tool");
+        let agent = config::configure_agent("grd-cache-test", None);
+        let mut state = state::State::default();
+        let repo = "owner/app";
+        let mut args = Args::parse_from(["grd", repo, "--tag", "v1.0.0", "--rename", "tool"]);
+        for (raw, expected) in [(false, &executable[..]), (true, &zip[..])] {
+            args.no_decompress = raw;
+            let written = install_release(
+                &args,
+                &agent,
+                repo,
+                &dest,
+                &release,
+                &asset,
+                naming::Platform::new("linux", "x86_64"),
+                &cache,
+                &mut state,
+            )
+            .expect("install the selected asset");
+            assert_eq!(written.as_deref(), Some("tool"));
+            assert_eq!(
+                std::fs::read(&output).expect("read install output"),
+                expected
+            );
+            assert_eq!(
+                state.get_cached(repo).and_then(|entry| entry.raw),
+                Some(raw)
+            );
+            assert_eq!(http.gets(), 1, "both installs must share the same download");
+        }
+    }
 
     #[test]
     fn test_read_token_from_reader_trims_input() {

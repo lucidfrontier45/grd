@@ -228,11 +228,12 @@ The cache lives in a per-user private directory:
   with a random name atomically (forced to owner-only on Unix) and records its
   path in `~/.grd/state.toml` so later runs reuse it. `GRD_CACHE_DIR` overrides
   the location.
-- A directory is trusted only when it is a real directory (not a symlink), is
-  owner-only and owned by the current user on Unix, and lives inside the user
-  profile on Windows — then it is writable. When it cannot be trusted, `grd`
-  still installs, but from a private temporary file it deletes afterwards,
-  without caching or reusing anything.
+- On Unix, the cache is created with owner-only permissions and `grd`
+  verifies its ownership, permissions, and parent directories. On Windows,
+  `grd` checks the actual owners and ACLs of the cache and its parents; being
+  under the user profile alone is not sufficient. When these checks fail,
+  `grd` installs from an anonymous temporary file instead of reusing or
+  publishing a cache entry.
 
 - **When it is used**: the cache is consulted only after the release and asset
   have been selected. A cached file is reused when it still exists and its size

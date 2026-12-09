@@ -1,11 +1,11 @@
 use std::{
-    io::{self, IsTerminal, Read},
+    fs::File,
+    io::{self, IsTerminal, Read, Seek},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail};
 use indicatif::{ProgressBar, ProgressStyle};
-use tempfile::NamedTempFile;
 use ureq::Agent;
 
 use crate::{cache::Cache, github::Asset};
@@ -17,15 +17,29 @@ use crate::{cache::Cache, github::Asset};
 #[derive(Debug)]
 pub enum DownloadSource {
     Cached(PathBuf),
-    Temporary(NamedTempFile),
+    Temporary(File),
 }
 
 impl DownloadSource {
-    /// The on-disk path to read the asset from.
-    pub fn path(&self) -> &Path {
+    /// The persistent path, absent when the asset was not cached.
+    pub fn cached_path(&self) -> Option<&Path> {
         match self {
-            Self::Cached(path) => path,
-            Self::Temporary(file) => file.path(),
+            Self::Cached(path) => Some(path),
+            Self::Temporary(_) => None,
+        }
+    }
+
+    pub(crate) fn open(&self) -> io::Result<File> {
+        match self {
+            Self::Cached(path) => File::open(path),
+            Self::Temporary(file) => {
+                // Use the held file, not a pathname in a potentially shared
+                // temp root. Clones share a cursor; every extraction pass
+                // resets it before reading.
+                let mut reader = file.try_clone()?;
+                reader.rewind()?;
+                Ok(reader)
+            }
         }
     }
 }
@@ -59,8 +73,18 @@ pub fn download_asset(
         .context("Failed to download asset")?;
     let mut reader = response.body_mut().as_reader();
 
-    let mut staging = cache.staging_file()?;
-    let written = stream_to(&mut reader, staging.as_file_mut(), &pb)?;
+    let mut staging = cache.staging_file();
+    let mut temporary = if staging.is_none() {
+        Some(tempfile::tempfile().context("Failed to create a temporary asset file")?)
+    } else {
+        None
+    };
+    let output = staging
+        .as_mut()
+        .map(tempfile::NamedTempFile::as_file_mut)
+        .or(temporary.as_mut())
+        .context("missing download file")?;
+    let written = stream_to(&mut reader, output, &pb)?;
     pb.finish_with_message("Downloaded");
 
     if written != asset.size {
@@ -71,11 +95,13 @@ pub fn download_asset(
         );
     }
 
-    if cache.is_trusted() {
+    if let Some(staging) = staging {
         let path = cache.publish(staging, asset.id)?;
         Ok(DownloadSource::Cached(path))
     } else {
-        Ok(DownloadSource::Temporary(staging))
+        Ok(DownloadSource::Temporary(
+            temporary.context("missing temporary asset file")?,
+        ))
     }
 }
 

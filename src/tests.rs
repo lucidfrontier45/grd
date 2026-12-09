@@ -16,6 +16,7 @@ use crate::{
     github::fetch_release_info,
     naming,
     state::State,
+    test_support::cache_workspace,
 };
 
 #[test]
@@ -138,7 +139,7 @@ fn test_integration_download_extract_save() {
     };
 
     dbg!(&asset);
-    let cache_dir = TempDir::new().unwrap();
+    let cache_dir = cache_workspace();
     let cache = Cache::at(cache_dir.path().join("cache"));
     assert!(cache.is_trusted(), "test fixture cache must be trusted");
     let source = download_asset(&agent, &asset, &cache, false).unwrap();
@@ -149,7 +150,7 @@ fn test_integration_download_extract_save() {
     // The lookup name decides: `rg` on unix, `rg.exe` on Windows.
     let out_name = if cfg!(windows) { "rg.exe" } else { "rg" };
     let result = extract_and_save(
-        source.path(),
+        source.cached_path().expect("verified cache output"),
         &asset.name,
         "rg",
         out_name,
@@ -184,7 +185,7 @@ fn test_integration_download_extract_save_renamed() {
         }
     };
 
-    let cache_dir = TempDir::new().unwrap();
+    let cache_dir = cache_workspace();
     let cache = Cache::at(cache_dir.path().join("cache"));
     assert!(cache.is_trusted(), "test fixture cache must be trusted");
     let source = download_asset(&agent, &asset, &cache, false).unwrap();
@@ -198,7 +199,7 @@ fn test_integration_download_extract_save_renamed() {
         "rg-renamed"
     };
     let result = extract_and_save(
-        source.path(),
+        source.cached_path().expect("verified cache output"),
         &asset.name,
         "rg",
         out_name,
