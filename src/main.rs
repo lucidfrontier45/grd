@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use grd::{
     asset,
+    cache,
     cli::{Args, Command, ConfigCommand, GithubPatAction, InstallDirAction},
     config, confirm_upgrade, download, extract, github, naming, state,
 };
@@ -284,13 +285,21 @@ fn cmd_list_platform() -> Result<()> {
 fn run_install(args: &Args) -> Result<()> {
     // One load feeds the destination, the auth token and the cached tag;
     // `install_release` reloads on its own after the download completes.
-    let state = state::State::load();
+    let mut state = state::State::load();
     let dest = resolve_dest(args, &state)?;
     let (agent, repo) = prepare_request(args, state.get_github_pat())?;
 
     if args.list {
         return list_available_releases(&agent, repo);
     }
+
+    // Resolve the raw-asset cache once, then pass it down. A dry run must not
+    // create the cache directory, so it gets a disabled cache instead.
+    let cache = if args.dry_run {
+        cache::Cache::disabled()
+    } else {
+        cache::Cache::resolve(&mut state)
+    };
 
     let cached_tag = state.get_cached(repo).map(|cached| cached.tag.clone());
     let release = match args.tag.as_deref() {
@@ -325,6 +334,7 @@ fn run_install(args: &Args) -> Result<()> {
         &release,
         &asset,
         naming::Platform::new(&os, &arch),
+        &cache,
     )
 }
 
@@ -468,6 +478,7 @@ fn listing(matches: &[github::Asset]) -> String {
 
 /// The tail of the install pipeline: dry-run report, up-to-date short-circuit,
 /// upgrade confirmation, then download/extract/record.
+#[allow(clippy::too_many_arguments)]
 fn install_release(
     args: &Args,
     agent: &Agent,
@@ -476,9 +487,10 @@ fn install_release(
     release: &github::Release,
     asset: &github::Asset,
     platform: naming::Platform<'_>,
+    cache: &cache::Cache,
 ) -> Result<()> {
-    let cache = state::State::load();
-    let cached = cache.get_cached(repo);
+    let state = state::State::load();
+    let cached = state.get_cached(repo);
 
     let lookup_name = resolve_lookup_name(args, repo);
     // The output name follows the lookup name (`--rename` > `--bin-name` >
@@ -487,7 +499,7 @@ fn install_release(
     // this name instead of re-deriving one.
     let out_name = resolve_out_name(args, repo, &asset.name, platform.os);
     let installed_path = dest.join(&out_name);
-    let up_to_date = is_up_to_date(args, cached, release, asset, &installed_path);
+    let up_to_date = is_up_to_date(args, cached, release, asset, dest, &out_name, &installed_path);
 
     if args.dry_run {
         return dry_run_report(dest, repo, release, asset, &out_name, up_to_date);
@@ -506,16 +518,32 @@ fn install_release(
         return Ok(());
     }
 
-    let out_file =
-        download_and_extract(args, agent, dest, asset, platform, &lookup_name, &out_name)?;
+    let out_file = download_and_extract(
+        args,
+        agent,
+        cache,
+        dest,
+        asset,
+        platform,
+        &lookup_name,
+        &out_name,
+    )?;
 
-    let mut cache = state::State::load();
-    cache
-        .set_cached(repo, &asset.name, &release.tag_name, dest, &out_file)
+    let mut state = state::State::load();
+    state
+        .record_install(&state::InstallRecord {
+            repo,
+            asset: &asset.name,
+            tag: &release.tag_name,
+            asset_id: asset.id,
+            destination: dest,
+            binary: &out_file,
+            raw: args.no_decompress,
+        })
         .context("failed to record the install in the state file")?;
     // The binary is already in place; still fail loudly so the user knows
     // this install will not be tracked (and so will re-download next time).
-    cache
+    state
         .save()
         .context("binary installed but failed to record it in the state file")?;
 
@@ -525,18 +553,20 @@ fn install_release(
 
 /// Download the asset (or reuse the raw cache) and extract it into `dest`,
 /// returning the output filename.
+#[allow(clippy::too_many_arguments)]
 fn download_and_extract(
     args: &Args,
     agent: &Agent,
+    cache: &cache::Cache,
     dest: &Path,
     asset: &github::Asset,
     platform: naming::Platform<'_>,
     lookup_name: &str,
     out_name: &str,
 ) -> Result<String> {
-    let cached = download::download_asset(agent, asset, args.force)?;
+    let source = download::download_asset(agent, asset, cache, args.force)?;
     extract::extract_and_save(
-        &cached,
+        source.path(),
         &asset.name,
         lookup_name,
         out_name,
@@ -568,25 +598,34 @@ fn install_exists(installed_path: &Path) -> bool {
     installed_path.exists()
 }
 
-/// True when the cached record already matches this release and asset.
-fn is_same_version(
-    cached: Option<&state::CachedRelease>,
-    release: &github::Release,
-    asset: &github::Asset,
-) -> bool {
-    cached.is_some_and(|c| c.tag == release.tag_name && c.asset == asset.name)
-}
-
-/// True when the install on disk is already at this exact release and asset
-/// and `--force` does not override — there is nothing to install.
+/// True when the install on disk already matches this exact request — same
+/// release, asset, destination, output filename, and extracted-vs-raw result —
+/// and `--force` does not override it.
 fn is_up_to_date(
     args: &Args,
     cached: Option<&state::CachedRelease>,
     release: &github::Release,
     asset: &github::Asset,
+    dest: &Path,
+    out_name: &str,
     installed_path: &Path,
 ) -> bool {
-    !is_forced(args) && is_same_version(cached, release, asset) && install_exists(installed_path)
+    if is_forced(args) {
+        return false;
+    }
+    let Some(dest_str) = dest.to_str() else {
+        return false;
+    };
+    let matches = cached.is_some_and(|c| {
+        c.matches_install(
+            &release.tag_name,
+            asset.id,
+            dest_str,
+            out_name,
+            args.no_decompress,
+        )
+    });
+    matches && install_exists(installed_path)
 }
 
 /// True when an existing install should be confirmed interactively before

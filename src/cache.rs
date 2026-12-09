@@ -1,54 +1,312 @@
-//! Raw release-asset cache in the OS temporary directory.
+//! Raw release-asset cache.
 //!
-//! Cached files are keyed by the GitHub asset ID and validated by size before
-//! reuse. The cache is not managed by `grd`: entries live until the OS or the
-//! user removes them, and any failure to read one is treated as a cache miss.
-//! It is deliberately independent of the install state, so the same raw bytes
-//! can back an install into a new destination, a re-install after the output
-//! was deleted, or a `--no-decompress` save.
+//! The cache holds the unextracted bytes of each downloaded asset so the same
+//! asset is not fetched twice. Cached files are keyed by the GitHub asset ID
+//! and validated by size before reuse.
+//!
+//! The directory must be private to the current user before it is trusted:
+//!
+//! - A per-user private temp location (an `XDG_RUNTIME_DIR` on Linux, the
+//!   per-user temp directory elsewhere) gets a stable `grd-cache` child.
+//! - Under a shared temp root, a private directory with a random name is
+//!   created atomically and its path is recorded in the user state file so
+//!   later runs reuse it.
+//!
+//! A directory is trusted only when it is a real directory (not a symlink),
+//! is owner-only on Unix, and is owned by and writable to the current user.
+//! When it cannot be trusted, downloads go to a private temporary file that is
+//! never cached, and an existing entry is never reused.
 
 use std::{env, fs, io, path::PathBuf};
 
-use crate::github::Asset;
+use anyhow::{Context, Result};
+use tempfile::NamedTempFile;
 
-/// Environment variable overriding the cache directory. Used by tests to keep
-/// runs isolated from the real system temporary directory.
+use crate::{github::Asset, state::State};
+
+/// Environment variable overriding the cache directory. Resolved once at
+/// startup (see [`Cache::resolve`]); tests pass a directory directly instead.
 const CACHE_DIR_ENV: &str = "GRD_CACHE_DIR";
 
-/// Directory name under the OS temporary directory.
+/// Child directory created under a per-user private temp root.
 const CACHE_DIR_NAME: &str = "grd-cache";
 
-/// The directory that holds cached raw assets.
-pub fn cache_dir() -> PathBuf {
-    match env::var_os(CACHE_DIR_ENV) {
-        Some(dir) => PathBuf::from(dir),
-        None => env::temp_dir().join(CACHE_DIR_NAME),
+/// Prefix for a randomly named private directory created under a shared root.
+const SHARED_DIR_PREFIX: &str = "grd-cache-";
+
+/// The resolved raw-asset cache.
+pub struct Cache {
+    dir: PathBuf,
+    trusted: bool,
+}
+
+impl Cache {
+    /// A cache backed by an explicit directory.
+    ///
+    /// Used for the `GRD_CACHE_DIR` override and by tests. The directory is
+    /// created if missing and trusted only if it passes the private checks.
+    pub fn at(dir: PathBuf) -> Self {
+        let trusted = prepare_private_dir(&dir).is_ok();
+        if !trusted {
+            eprintln!(
+                "Warning: cache directory {:?} is not private; caching disabled",
+                dir
+            );
+        }
+        Self { dir, trusted }
+    }
+
+    /// A cache that never stores anything: downloads go to a private temporary
+    /// file and are not reused. Used by `--dry-run`, which must not create the
+    /// cache directory.
+    pub fn disabled() -> Self {
+        Self {
+            dir: env::temp_dir().join(CACHE_DIR_NAME),
+            trusted: false,
+        }
+    }
+
+    /// Resolve the cache once at startup.
+    ///
+    /// Order: the `GRD_CACHE_DIR` override, then a per-user private temp root,
+    /// then a private directory created under the shared temp root and recorded
+    /// in the user state file for later runs.
+    pub fn resolve(state: &mut State) -> Self {
+        if let Some(dir) = env::var_os(CACHE_DIR_ENV) {
+            return Self::at(PathBuf::from(dir));
+        }
+
+        if let Some(root) = private_temp_root() {
+            return Self::at(root.join(CACHE_DIR_NAME));
+        }
+
+        // A shared temp root: reuse a recorded private directory if it still
+        // checks out, otherwise create one and record it in the user state.
+        let base = env::temp_dir();
+        if let Some(dir) = state.get_cache_dir().map(PathBuf::from)
+            && verify_private_dir(&dir).is_ok()
+        {
+            return Self { dir, trusted: true };
+        }
+
+        match create_private_dir_in(&base) {
+            Ok(dir) => {
+                if let Some(path) = dir.to_str() {
+                    state.set_cache_dir(path);
+                    if let Err(e) = state.save() {
+                        eprintln!("Warning: failed to record the cache directory: {e}");
+                    }
+                }
+                Self { dir, trusted: true }
+            }
+            Err(e) => {
+                eprintln!("Warning: cannot create a private cache directory ({e}); caching disabled");
+                Self {
+                    dir: base.join(CACHE_DIR_NAME),
+                    trusted: false,
+                }
+            }
+        }
+    }
+
+    /// True when the directory passed the private checks and may be used.
+    pub fn is_trusted(&self) -> bool {
+        self.trusted
+    }
+
+    /// The cache directory.
+    pub fn dir(&self) -> &std::path::Path {
+        &self.dir
+    }
+
+    /// The cache file path for `asset_id`.
+    ///
+    /// The asset ID is the key, not the filename or tag: a replacement uploaded
+    /// under the same name gets a new ID and therefore a new entry.
+    pub fn cached_path(&self, asset_id: u64) -> PathBuf {
+        self.dir.join(asset_id.to_string())
+    }
+
+    /// The cached file for `asset`, when it can be trusted and matches by size.
+    ///
+    /// A missing file, a symlink, a directory, a wrong-size file, or an
+    /// untrusted cache is a miss and triggers a fresh download.
+    pub fn lookup(&self, asset: &Asset) -> Option<PathBuf> {
+        if !self.trusted {
+            return None;
+        }
+        let path = self.cached_path(asset.id);
+        let metadata = fs::symlink_metadata(&path).ok()?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() != asset.size {
+            return None;
+        }
+        Some(path)
+    }
+
+    /// A staging file for a download.
+    ///
+    /// A trusted cache stages inside the cache directory, so publishing is an
+    /// atomic rename within one filesystem. An untrusted cache stages in the
+    /// private OS temp directory and is never published.
+    pub fn staging_file(&self) -> Result<NamedTempFile> {
+        if self.trusted {
+            prepare_private_dir(&self.dir).context("Failed to prepare the cache directory")?;
+            NamedTempFile::new_in(&self.dir).context("Failed to create a staging file")
+        } else {
+            NamedTempFile::new().context("Failed to create a staging file")
+        }
+    }
+
+    /// Publish a completed, size-checked download, atomically replacing any
+    /// existing entry. Only valid for a trusted cache.
+    pub fn publish(&self, staging: NamedTempFile, asset_id: u64) -> Result<PathBuf> {
+        let final_path = self.cached_path(asset_id);
+        staging
+            .persist(&final_path)
+            .with_context(|| format!("Failed to publish asset {asset_id} to the cache"))?;
+        Ok(final_path)
     }
 }
 
-/// The cache file path for `asset_id`.
-///
-/// The GitHub asset ID is the key, not the filename or tag: a replacement
-/// uploaded under the same name gets a new ID and therefore a new entry.
-pub fn cached_path(asset_id: u64) -> PathBuf {
-    cache_dir().join(asset_id.to_string())
-}
-
-/// The cached file for `asset`, when it is safe to reuse.
-///
-/// An entry is reused only when it is a regular file whose size matches the
-/// asset metadata. A missing file, a wrong-size file, or a directory is a
-/// cache miss and triggers a fresh download.
-pub fn lookup(asset: &Asset) -> Option<PathBuf> {
-    let path = cached_path(asset.id);
-    let metadata = fs::metadata(&path).ok()?;
-    if !metadata.is_file() || metadata.len() != asset.size {
-        return None;
+/// The per-user private temp root, when the platform provides one.
+#[cfg(unix)]
+fn private_temp_root() -> Option<PathBuf> {
+    if let Some(dir) = env::var_os("XDG_RUNTIME_DIR") {
+        let dir = PathBuf::from(dir);
+        if verify_private_dir(&dir).is_ok() {
+            return Some(dir);
+        }
     }
-    Some(path)
+    let temp = env::temp_dir();
+    verify_private_dir(&temp).is_ok().then_some(temp)
 }
 
-/// Ensure the cache directory exists.
-pub fn ensure_dir() -> io::Result<()> {
-    fs::create_dir_all(cache_dir())
+/// On non-Unix platforms the OS temp directory is per-user.
+#[cfg(not(unix))]
+fn private_temp_root() -> Option<PathBuf> {
+    Some(env::temp_dir())
+}
+
+/// Create `dir` (recursively) with owner-only permissions where supported.
+fn create_private_dir(dir: &std::path::Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)
+    }
+}
+
+/// Create the directory if needed, then verify it is private.
+fn prepare_private_dir(dir: &std::path::Path) -> io::Result<()> {
+    create_private_dir(dir)?;
+    verify_private_dir(dir)
+}
+
+/// Verify a directory is safe to cache in.
+///
+/// Rejects symlinks and non-directories. On Unix, requires owner-only
+/// permissions and that the directory is owned by the current user (proven by
+/// creating a probe file and comparing ownership). A probe file also confirms
+/// the directory is writable.
+fn verify_private_dir(dir: &std::path::Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(dir)?;
+    if metadata.file_type().is_symlink() {
+        return Err(invalid("cache path is a symlink"));
+    }
+    if !metadata.is_dir() {
+        return Err(invalid("cache path is not a directory"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.mode() & 0o077 != 0 {
+            return Err(invalid("cache directory is not private"));
+        }
+    }
+
+    let probe = NamedTempFile::new_in(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let probe_uid = probe.as_file().metadata()?.uid();
+        if probe_uid != metadata.uid() {
+            probe.close().ok();
+            return Err(invalid("cache directory is not owned by the current user"));
+        }
+    }
+    probe.close()?;
+    Ok(())
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+/// Create an atomically named private directory under `base` and keep it.
+fn create_private_dir_in(base: &std::path::Path) -> io::Result<PathBuf> {
+    let dir = tempfile::Builder::new()
+        .prefix(SHARED_DIR_PREFIX)
+        .tempdir_in(base)?;
+    let path = dir.keep();
+    verify_private_dir(&path)?;
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_at_trusts_a_private_temp_dir() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache = Cache::at(dir.path().to_path_buf());
+        assert!(cache.is_trusted());
+        assert_eq!(cache.dir(), dir.path());
+    }
+
+    #[test]
+    fn test_create_private_dir_is_reused() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let nested = dir.path().join("cache");
+        prepare_private_dir(&nested).unwrap();
+        // A second call on the existing directory succeeds (idempotent).
+        prepare_private_dir(&nested).unwrap();
+        assert!(nested.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_verify_rejects_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("target");
+        fs::create_dir(&target).unwrap();
+        let link = dir.path().join("link");
+        symlink(&target, &link).unwrap();
+
+        assert!(verify_private_dir(&link).is_err(), "a symlink must be rejected");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_verify_rejects_non_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("shared");
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(
+            verify_private_dir(&path).is_err(),
+            "group/other permissions must be rejected"
+        );
+    }
 }

@@ -1,9 +1,9 @@
-//! Deterministic tests for the raw asset cache.
+//! Deterministic tests for the raw asset cache and the install identity check.
 //!
 //! A local HTTP fixture serves asset bytes and counts how many times the asset
-//! body is fetched. Each test pins `GRD_CACHE_DIR` to an isolated directory, so
-//! cache state never leaks between runs. The `env_lock` guard serializes tests
-//! that mutate process-global environment variables.
+//! body is fetched. Each test passes its own `TempDir`-backed cache into the
+//! download layer, so cache state never leaks between runs and the process
+//! environment is never mutated.
 
 use std::{
     fs,
@@ -11,7 +11,7 @@ use std::{
     net::{TcpListener, TcpStream},
     path::Path,
     sync::{
-        Arc, MutexGuard,
+        Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
@@ -21,47 +21,14 @@ use std::{
 use tempfile::TempDir;
 
 use crate::{
-    cache,
+    cache::Cache,
     config::configure_agent,
     download::download_asset,
     extract::extract_and_save,
     github::Asset,
     naming::Platform,
-    state::env_lock,
+    state::{InstallRecord, State},
 };
-
-/// Isolated cache directory for one test; removed on drop.
-struct CacheDirGuard {
-    _lock: MutexGuard<'static, ()>,
-    dir: TempDir,
-}
-
-impl CacheDirGuard {
-    fn new() -> Self {
-        let lock = env_lock().lock().unwrap();
-        let dir = TempDir::new().unwrap();
-        // SAFETY: the guard holds `env_lock`, which serializes every test that
-        // mutates GRD_CACHE_DIR or GRD_STATE_PATH.
-        unsafe {
-            std::env::set_var("GRD_CACHE_DIR", dir.path());
-        }
-        Self { _lock: lock, dir }
-    }
-
-    fn path(&self) -> &Path {
-        self.dir.path()
-    }
-}
-
-impl Drop for CacheDirGuard {
-    fn drop(&mut self) {
-        // SAFETY: the mutex guard held in this struct is still alive here, so
-        // the environment update stays serialized.
-        unsafe {
-            std::env::remove_var("GRD_CACHE_DIR");
-        }
-    }
-}
 
 /// A local HTTP server that serves `body` at `/asset` and counts the GETs.
 struct Fixture {
@@ -203,55 +170,67 @@ fn extract(cached: &Path, name: &str, out_name: &str, dest: &Path, no_decompress
     .unwrap()
 }
 
+/// A private cache directory backed by a fresh `TempDir`.
+fn test_cache(dir: &TempDir) -> Cache {
+    Cache::at(dir.path().to_path_buf())
+}
+
 #[test]
 fn test_second_download_reuses_the_cached_bytes() {
     let body = b"raw-release-bytes".to_vec();
     let server = Fixture::serve(body.clone());
-    let _cache = CacheDirGuard::new();
+    let cache_dir = TempDir::new().unwrap();
+    let cache = test_cache(&cache_dir);
     let asset = make_asset(&server.url(), 101, "app.tar.gz", &body);
 
-    let first = download_asset(&agent(), &asset, false).unwrap();
-    let second = download_asset(&agent(), &asset, false).unwrap();
+    let first = download_asset(&agent(), &asset, &cache, false).unwrap();
+    let second = download_asset(&agent(), &asset, &cache, false).unwrap();
 
     assert_eq!(server.gets(), 1, "the asset body must be fetched once");
-    assert_eq!(first, second);
-    assert_eq!(fs::read(&first).unwrap(), body);
+    assert_eq!(first.path(), second.path());
+    assert_eq!(fs::read(first.path()).unwrap(), body);
 }
 
 #[test]
 fn test_changed_destination_reuses_the_cached_bytes() {
     let body = zip_with_entry("app", b"binary-bytes");
     let server = Fixture::serve(body.clone());
-    let _cache = CacheDirGuard::new();
+    let cache_dir = TempDir::new().unwrap();
+    let cache = test_cache(&cache_dir);
     let asset = make_asset(&server.url(), 102, "app.zip", &body);
 
     let dest_a = TempDir::new().unwrap();
     let dest_b = TempDir::new().unwrap();
 
     for dest in [dest_a.path(), dest_b.path()] {
-        let cached = download_asset(&agent(), &asset, false).unwrap();
-        let written = extract(&cached, &asset.name, "app", dest, false);
+        let source = download_asset(&agent(), &asset, &cache, false).unwrap();
+        let written = extract(source.path(), &asset.name, "app", dest, false);
         assert_eq!(written, "app");
         assert_eq!(fs::read(dest.join("app")).unwrap(), b"binary-bytes");
     }
 
-    assert_eq!(server.gets(), 1, "reinstalling elsewhere must reuse the cache");
+    assert_eq!(
+        server.gets(),
+        1,
+        "reinstalling elsewhere must reuse the cache"
+    );
 }
 
 #[test]
 fn test_deleted_output_reuses_the_cached_bytes() {
     let body = zip_with_entry("app", b"binary-bytes");
     let server = Fixture::serve(body.clone());
-    let _cache = CacheDirGuard::new();
+    let cache_dir = TempDir::new().unwrap();
+    let cache = test_cache(&cache_dir);
     let asset = make_asset(&server.url(), 103, "app.zip", &body);
     let dest = TempDir::new().unwrap();
 
-    let cached = download_asset(&agent(), &asset, false).unwrap();
-    extract(&cached, &asset.name, "app", dest.path(), false);
+    let source = download_asset(&agent(), &asset, &cache, false).unwrap();
+    extract(source.path(), &asset.name, "app", dest.path(), false);
     fs::remove_file(dest.path().join("app")).unwrap();
 
-    let cached_again = download_asset(&agent(), &asset, false).unwrap();
-    extract(&cached_again, &asset.name, "app", dest.path(), false);
+    let source_again = download_asset(&agent(), &asset, &cache, false).unwrap();
+    extract(source_again.path(), &asset.name, "app", dest.path(), false);
 
     assert!(dest.path().join("app").exists());
     assert_eq!(server.gets(), 1, "a re-install must reuse the cache");
@@ -261,20 +240,27 @@ fn test_deleted_output_reuses_the_cached_bytes() {
 fn test_no_decompress_reuses_the_cached_bytes() {
     let body = zip_with_entry("app", b"binary-bytes");
     let server = Fixture::serve(body.clone());
-    let _cache = CacheDirGuard::new();
+    let cache_dir = TempDir::new().unwrap();
+    let cache = test_cache(&cache_dir);
     let asset = make_asset(&server.url(), 104, "app.zip", &body);
 
     let extracted_dir = TempDir::new().unwrap();
-    let cached = download_asset(&agent(), &asset, false).unwrap();
-    extract(&cached, &asset.name, "app", extracted_dir.path(), false);
+    let source = download_asset(&agent(), &asset, &cache, false).unwrap();
+    extract(source.path(), &asset.name, "app", extracted_dir.path(), false);
     assert_eq!(
         fs::read(extracted_dir.path().join("app")).unwrap(),
         b"binary-bytes"
     );
 
     let raw_dir = TempDir::new().unwrap();
-    let cached_again = download_asset(&agent(), &asset, false).unwrap();
-    let written = extract(&cached_again, &asset.name, "app.zip", raw_dir.path(), true);
+    let source_again = download_asset(&agent(), &asset, &cache, false).unwrap();
+    let written = extract(
+        source_again.path(),
+        &asset.name,
+        "app.zip",
+        raw_dir.path(),
+        true,
+    );
 
     assert_eq!(written, "app.zip");
     assert_eq!(
@@ -282,79 +268,151 @@ fn test_no_decompress_reuses_the_cached_bytes() {
         body,
         "--no-decompress copies the cached bytes verbatim"
     );
-    assert_eq!(server.gets(), 1, "switching to --no-decompress must reuse the cache");
+    assert_eq!(
+        server.gets(),
+        1,
+        "switching to --no-decompress must reuse the cache"
+    );
+}
+
+/// Install-path regression: an install made with `--rename` must not be
+/// reported as up to date for a later `--no-decompress` request, and that
+/// request must reuse the cached bytes without a second asset GET.
+#[test]
+fn test_rename_then_no_decompress_refreshes_and_reuses() {
+    let body = zip_with_entry("app", b"binary-bytes");
+    let server = Fixture::serve(body.clone());
+    let cache_dir = TempDir::new().unwrap();
+    let cache = test_cache(&cache_dir);
+    let asset = make_asset(&server.url(), 401, "app.zip", &body);
+    let dest = TempDir::new().unwrap();
+    let dest_str = dest.path().to_str().unwrap();
+    let tag = "v1.0.0";
+
+    // Run 1: extract with --rename tool.
+    let source = download_asset(&agent(), &asset, &cache, false).unwrap();
+    let written = extract(source.path(), &asset.name, "tool", dest.path(), false);
+    assert_eq!(written, "tool");
+    assert_eq!(
+        fs::read(dest.path().join("tool")).unwrap(),
+        b"binary-bytes"
+    );
+
+    let mut state = State::default();
+    state
+        .record_install(&InstallRecord {
+            repo: "owner/repo",
+            asset: &asset.name,
+            tag,
+            asset_id: asset.id,
+            destination: dest.path(),
+            binary: "tool",
+            raw: false,
+        })
+        .unwrap();
+    assert_eq!(server.gets(), 1);
+
+    // Run 2: the same asset, but saved raw under the archive name. The
+    // recorded install (output `tool`, extracted) must not match.
+    let cached = state.get_cached("owner/repo").unwrap();
+    assert!(
+        !cached.matches_install(tag, asset.id, dest_str, "app.zip", true),
+        "a raw save must not be treated as already installed"
+    );
+
+    let source_again = download_asset(&agent(), &asset, &cache, false).unwrap();
+    let written = extract(
+        source_again.path(),
+        &asset.name,
+        "app.zip",
+        dest.path(),
+        true,
+    );
+    assert_eq!(written, "app.zip");
+    assert_eq!(fs::read(dest.path().join("app.zip")).unwrap(), body);
+    assert_eq!(
+        server.gets(),
+        1,
+        "switching to --no-decompress must reuse the cached bytes"
+    );
 }
 
 #[test]
 fn test_force_redownloads_and_replaces_the_entry() {
     let body = b"raw-release-bytes".to_vec();
     let server = Fixture::serve(body.clone());
-    let _cache = CacheDirGuard::new();
+    let cache_dir = TempDir::new().unwrap();
+    let cache = test_cache(&cache_dir);
     let asset = make_asset(&server.url(), 105, "app.tar.gz", &body);
 
-    let first = download_asset(&agent(), &asset, false).unwrap();
+    let first = download_asset(&agent(), &asset, &cache, false).unwrap();
     assert_eq!(server.gets(), 1);
 
-    let forced = download_asset(&agent(), &asset, true).unwrap();
+    let forced = download_asset(&agent(), &asset, &cache, true).unwrap();
     assert_eq!(server.gets(), 2, "--force must bypass the cache lookup");
-    assert_eq!(forced, first);
-    assert_eq!(fs::read(&forced).unwrap(), body);
+    assert_eq!(forced.path(), first.path());
+    assert_eq!(fs::read(forced.path()).unwrap(), body);
 }
 
 #[test]
 fn test_cache_eviction_triggers_a_new_download() {
     let body = b"raw-release-bytes".to_vec();
     let server = Fixture::serve(body.clone());
-    let guard = CacheDirGuard::new();
+    let cache_dir = TempDir::new().unwrap();
+    let cache = test_cache(&cache_dir);
     let asset = make_asset(&server.url(), 106, "app.tar.gz", &body);
 
-    let first = download_asset(&agent(), &asset, false).unwrap();
-    assert_eq!(first.parent(), Some(guard.path()));
+    let first = download_asset(&agent(), &asset, &cache, false).unwrap();
+    assert_eq!(first.path().parent(), Some(cache.dir()));
     assert_eq!(server.gets(), 1);
 
-    fs::remove_file(&first).unwrap();
-    let second = download_asset(&agent(), &asset, false).unwrap();
+    fs::remove_file(first.path()).unwrap();
+    let second = download_asset(&agent(), &asset, &cache, false).unwrap();
     assert_eq!(server.gets(), 2, "a removed entry is a cache miss");
-    assert_eq!(fs::read(&second).unwrap(), body);
+    assert_eq!(fs::read(second.path()).unwrap(), body);
 }
 
 #[test]
 fn test_wrong_size_entry_is_downloaded_again() {
     let body = b"raw-release-bytes".to_vec();
     let server = Fixture::serve(body.clone());
-    let guard = CacheDirGuard::new();
+    let cache_dir = TempDir::new().unwrap();
+    let cache = test_cache(&cache_dir);
     let asset = make_asset(&server.url(), 107, "app.tar.gz", &body);
 
-    fs::create_dir_all(guard.path()).unwrap();
-    fs::write(cache::cached_path(asset.id), b"too-short").unwrap();
+    fs::write(cache.cached_path(asset.id), b"too-short").unwrap();
 
-    let path = download_asset(&agent(), &asset, false).unwrap();
+    let source = download_asset(&agent(), &asset, &cache, false).unwrap();
     assert_eq!(server.gets(), 1, "a wrong-size entry is a cache miss");
-    assert_eq!(fs::read(&path).unwrap(), body);
+    assert_eq!(fs::read(source.path()).unwrap(), body);
 }
 
 #[test]
-fn test_same_name_different_id_are_distinct_entries() {
+fn test_same_name_replacement_with_new_id_triggers_fresh_get() {
     let body = b"raw-release-bytes".to_vec();
     let server = Fixture::serve(body.clone());
-    let _cache = CacheDirGuard::new();
+    let cache_dir = TempDir::new().unwrap();
+    let cache = test_cache(&cache_dir);
 
-    let first = make_asset(&server.url(), 201, "app.tar.gz", &body);
+    let original = make_asset(&server.url(), 201, "app.tar.gz", &body);
     let replacement = make_asset(&server.url(), 202, "app.tar.gz", &body);
 
-    download_asset(&agent(), &first, false).unwrap();
-    let second_path = download_asset(&agent(), &replacement, false).unwrap();
+    download_asset(&agent(), &original, &cache, false).unwrap();
+    let replacement_source = download_asset(&agent(), &replacement, &cache, false).unwrap();
 
     assert_eq!(
         server.gets(),
         2,
-        "a replacement under the same name has a different ID and must not reuse the entry"
+        "a replacement under the same name has a new ID and must be fetched"
     );
-    assert_ne!(cache::cached_path(first.id), cache::cached_path(replacement.id));
-    assert_eq!(fs::read(&second_path).unwrap(), body);
+    assert_ne!(
+        cache.cached_path(original.id),
+        cache.cached_path(replacement.id)
+    );
+    assert_eq!(fs::read(replacement_source.path()).unwrap(), body);
 
     // The original entry is still keyed by its own ID and reused.
-    download_asset(&agent(), &first, false).unwrap();
+    download_asset(&agent(), &original, &cache, false).unwrap();
     assert_eq!(server.gets(), 2);
 }
 
@@ -362,23 +420,25 @@ fn test_same_name_different_id_are_distinct_entries() {
 fn test_interrupted_download_keeps_the_valid_entry() {
     let body = b"raw-release-bytes".to_vec();
     let good = Fixture::serve(body.clone());
-    let _cache = CacheDirGuard::new();
+    let cache_dir = TempDir::new().unwrap();
+    let cache = test_cache(&cache_dir);
 
     let asset = make_asset(&good.url(), 301, "app.tar.gz", &body);
-    let path = download_asset(&agent(), &asset, false).unwrap();
+    let path = download_asset(&agent(), &asset, &cache, false).unwrap();
     assert_eq!(good.gets(), 1);
+    let cached_path = path.path().to_path_buf();
 
     // A truncated transfer must fail without replacing the valid entry.
     let truncated = Fixture::serve_truncated(body.clone(), Some(body.len() / 2));
     let interrupted = make_asset(&truncated.url(), 301, "app.tar.gz", &body);
-    let err = download_asset(&agent(), &interrupted, true).unwrap_err();
+    let err = download_asset(&agent(), &interrupted, &cache, true).unwrap_err();
     assert!(
         err.to_string().contains("expected"),
         "size mismatch must be reported: {err}"
     );
     assert_eq!(truncated.gets(), 1);
     assert_eq!(
-        fs::read(&path).unwrap(),
+        fs::read(&cached_path).unwrap(),
         body,
         "a failed download must not replace a valid entry"
     );
@@ -388,17 +448,39 @@ fn test_interrupted_download_keeps_the_valid_entry() {
 fn test_interrupted_download_publishes_no_entry() {
     let body = b"raw-release-bytes".to_vec();
     let truncated = Fixture::serve_truncated(body.clone(), Some(body.len() / 2));
-    let _cache = CacheDirGuard::new();
+    let cache_dir = TempDir::new().unwrap();
+    let cache = test_cache(&cache_dir);
 
     let asset = make_asset(&truncated.url(), 302, "app.tar.gz", &body);
-    let err = download_asset(&agent(), &asset, false).unwrap_err();
+    let err = download_asset(&agent(), &asset, &cache, false).unwrap_err();
     assert!(
         err.to_string().contains("expected"),
         "size mismatch must be reported: {err}"
     );
 
     assert!(
-        !cache::cached_path(asset.id).exists(),
+        !cache.cached_path(asset.id).exists(),
         "an interrupted download must not publish a partial entry"
     );
+}
+
+#[test]
+fn test_untrusted_cache_downloads_every_time() {
+    let body = b"raw-release-bytes".to_vec();
+    let server = Fixture::serve(body.clone());
+    let cache = Cache::disabled();
+    assert!(!cache.is_trusted(), "a disabled cache is never trusted");
+
+    let asset = make_asset(&server.url(), 501, "app.tar.gz", &body);
+
+    let first = download_asset(&agent(), &asset, &cache, false).unwrap();
+    let second = download_asset(&agent(), &asset, &cache, false).unwrap();
+
+    assert_eq!(server.gets(), 2, "an untrusted cache never reuses bytes");
+    assert_ne!(
+        first.path(),
+        second.path(),
+        "each install gets its own temporary file"
+    );
+    assert_eq!(fs::read(first.path()).unwrap(), body);
 }

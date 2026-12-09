@@ -8,6 +8,7 @@ use tempfile::TempDir;
 
 use crate::{
     asset::{Selection, find_asset},
+    cache::Cache,
     cli::{Args, Command},
     config::{configure_agent, get_auth_token, resolve_auth_token},
     download::download_asset,
@@ -137,7 +138,9 @@ fn test_integration_download_extract_save() {
     };
 
     dbg!(&asset);
-    let source = download_asset(&agent, &asset, false).unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    let cache = Cache::at(cache_dir.path().to_path_buf());
+    let source = download_asset(&agent, &asset, &cache, false).unwrap();
 
     let temp_dir = TempDir::new().unwrap();
     let dest_dir = temp_dir.path();
@@ -145,7 +148,7 @@ fn test_integration_download_extract_save() {
     // The lookup name decides: `rg` on unix, `rg.exe` on Windows.
     let out_name = if cfg!(windows) { "rg.exe" } else { "rg" };
     let result = extract_and_save(
-        &source,
+        source.path(),
         &asset.name,
         "rg",
         out_name,
@@ -180,7 +183,9 @@ fn test_integration_download_extract_save_renamed() {
         }
     };
 
-    let source = download_asset(&agent, &asset, false).unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    let cache = Cache::at(cache_dir.path().to_path_buf());
+    let source = download_asset(&agent, &asset, &cache, false).unwrap();
 
     let temp_dir = TempDir::new().unwrap();
     let dest_dir = temp_dir.path();
@@ -191,7 +196,7 @@ fn test_integration_download_extract_save_renamed() {
         "rg-renamed"
     };
     let result = extract_and_save(
-        &source,
+        source.path(),
         &asset.name,
         "rg",
         out_name,

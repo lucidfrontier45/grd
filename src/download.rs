@@ -1,6 +1,6 @@
 use std::{
     io::{self, IsTerminal, Read},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail};
@@ -8,25 +8,49 @@ use indicatif::{ProgressBar, ProgressStyle};
 use tempfile::NamedTempFile;
 use ureq::Agent;
 
-use crate::{cache, github::Asset};
+use crate::{cache::Cache, github::Asset};
 
-/// Ensure the raw bytes for `asset` are cached, downloading them when needed,
-/// and return the path to the cached file.
+/// Where the raw asset bytes came from for this install.
+///
+/// A cached file is persisted and reusable across runs; a temporary file backs
+/// a single install when the cache cannot be trusted and is removed on drop.
+#[derive(Debug)]
+pub enum DownloadSource {
+    Cached(PathBuf),
+    Temporary(NamedTempFile),
+}
+
+impl DownloadSource {
+    /// The on-disk path to read the asset from.
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Cached(path) => path,
+            Self::Temporary(file) => file.path(),
+        }
+    }
+}
+
+/// Ensure the raw bytes for `asset` are available, downloading them when
+/// needed, and return the source to install from.
 ///
 /// A cached entry whose size matches the asset metadata is reused unless
-/// `force` is set. The response is streamed to a staging file inside the cache
-/// directory and published (atomically) only once its size matches the asset
-/// metadata, so a failed or interrupted download never leaves a partial entry
-/// or replaces a valid one — even under `--force`.
-pub fn download_asset(agent: &Agent, asset: &Asset, force: bool) -> Result<PathBuf> {
+/// `force` is set. The response streams to a staging file and is published
+/// atomically only once its size matches the asset metadata, so a failed or
+/// interrupted download never leaves a partial entry or replaces a valid one —
+/// even under `--force`. When the cache is untrusted the bytes go to a private
+/// temporary file and are never cached.
+pub fn download_asset(
+    agent: &Agent,
+    asset: &Asset,
+    cache: &Cache,
+    force: bool,
+) -> Result<DownloadSource> {
     if !force
-        && let Some(path) = cache::lookup(asset)
+        && let Some(path) = cache.lookup(asset)
     {
         println!("Using cached asset '{}'", asset.name);
-        return Ok(path);
+        return Ok(DownloadSource::Cached(path));
     }
-
-    cache::ensure_dir().context("Failed to create cache directory")?;
 
     println!("Downloading...");
     let pb = progress_bar(asset.size)?;
@@ -37,8 +61,7 @@ pub fn download_asset(agent: &Agent, asset: &Asset, force: bool) -> Result<PathB
         .context("Failed to download asset")?;
     let mut reader = response.body_mut().as_reader();
 
-    let mut staging =
-        NamedTempFile::new_in(cache::cache_dir()).context("Failed to create staging file")?;
+    let mut staging = cache.staging_file()?;
     let written = stream_to(&mut reader, staging.as_file_mut(), &pb)?;
     pb.finish_with_message("Downloaded");
 
@@ -50,11 +73,12 @@ pub fn download_asset(agent: &Agent, asset: &Asset, force: bool) -> Result<PathB
         );
     }
 
-    let final_path = cache::cached_path(asset.id);
-    staging
-        .persist(&final_path)
-        .with_context(|| format!("Failed to publish '{}' to the cache", asset.name))?;
-    Ok(final_path)
+    if cache.is_trusted() {
+        let path = cache.publish(staging, asset.id)?;
+        Ok(DownloadSource::Cached(path))
+    } else {
+        Ok(DownloadSource::Temporary(staging))
+    }
 }
 
 /// A progress bar for `total` bytes, or a hidden one when stderr is not a

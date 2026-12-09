@@ -215,11 +215,22 @@ grd owner/repo --no-ext-filter
 
 ## Raw Asset Cache
 
-`grd` keeps the unextracted bytes of each downloaded release asset in the OS
-temporary directory (a `grd-cache` directory under the platform temp path), so
-the same asset is not downloaded twice. Entries are keyed by GitHub's asset ID,
-not by filename or tag, so a replacement uploaded under the same name is
-treated as a distinct asset. `GRD_CACHE_DIR` overrides the location.
+`grd` keeps the unextracted bytes of each downloaded release asset so the same
+asset is not downloaded twice. Entries are keyed by GitHub's asset ID, not by
+filename or tag, so a replacement uploaded under the same name is treated as a
+distinct asset.
+
+The cache lives in a per-user private directory:
+
+- On Linux, an `XDG_RUNTIME_DIR` when set, else a private temp root; on macOS
+  and Windows the per-user temp directory is used, with a `grd-cache` child.
+- When only a shared temp root is available, `grd` creates a private directory
+  with a random name atomically and records its path in `~/.grd/state.toml` so
+  later runs reuse it. `GRD_CACHE_DIR` overrides the location.
+- A directory is trusted only when it is a real directory (not a symlink), is
+  owner-only on Unix, and is owned by and writable to the current user. When it
+  cannot be trusted, `grd` still installs, but from a private temporary file it
+  deletes afterwards, without caching or reusing anything.
 
 - **When it is used**: the cache is consulted only after the release and asset
   have been selected. A cached file is reused when it still exists and its size
@@ -354,8 +365,12 @@ To avoid redundant downloads, `grd` caches the last-downloaded release version p
 repository in `~/.grd/state.toml`:
 
 - **When checked**: On every run *without* `--tag` or `--force`.
-- **Conditions for a hit**: The target binary already exists on disk **and** the
-  cached release tag **and** asset name both match the latest release from GitHub.
+- **Conditions for a hit**: The recorded install must describe exactly this
+  request — the GitHub asset ID, destination directory, output filename, and
+  whether the result was extracted or saved raw (`--no-decompress`) — **and** the
+  output file must still exist on disk. Entries written by older versions lack
+  the asset ID and raw flag, so they never hit: the next install re-checks the
+  output, refreshes the record, and reuses the raw cache when it can.
 - **On hit**: Prints `Already at <asset> version <tag>` and exits without downloading.
 - **On miss or not checked**: Proceeds to download, then updates the cache.
 - **Bypass**: Use `--force` to skip the cache and force a fresh download.
@@ -364,11 +379,14 @@ repository in `~/.grd/state.toml`:
 - **Format**: TOML keyed by `"owner/repo"`:
   ```toml
   [versions]
-  "owner/repo" = { tag = "v1.0.0", asset = "app-linux-x86_64.tar.gz", destination = "/usr/local/bin" }
+  "owner/repo" = { tag = "v1.0.0", asset = "app-linux-x86_64.tar.gz", asset_id = 123456789, destination = "/usr/local/bin", binary = "app", raw = false }
   ```
+  - `asset_id` records the GitHub asset ID that was installed.
   - `destination` is mandatory and records where the binary was installed.
   - `binary` records the installed filename (e.g. `fd.exe` on Windows). Entries written before `--rename` existed omit it; `grd remove` and `grd info` then fall back to the repo basename.
+  - `raw` records whether the asset was saved raw (`--no-decompress`) rather than extracted.
   - An optional `default_install_dir` at the top level may be set via `grd register <path>`. When `--destination` is not passed, newly downloaded releases use this path.
+  - An optional `cache_dir` at the top level records a private raw-asset cache directory created under a shared temp root.
   - An optional `stable_scan_limit` at the top level bounds the release-list walk used to resolve "latest" (see [Version Resolution](#version-resolution)); invalid values (below 1, negative, non-integer) fall back to the default of 20 instead of corrupting the state file.
   - Paths kept in the state file must be valid UTF-8, because the file itself is TOML. A `--destination` or a registered install directory whose bytes are not valid UTF-8 is rejected with an error instead of being stored mangled, which would point later installs at a different directory.
 
