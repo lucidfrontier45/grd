@@ -5,7 +5,7 @@ use std::{
     fs::{self, Metadata},
     io,
     mem::size_of_val,
-    os::windows::fs::MetadataExt,
+    os::windows::{ffi::OsStrExt, fs::MetadataExt},
     path::Path,
     ptr::{self, null_mut},
 };
@@ -30,7 +30,6 @@ use windows_sys::Win32::{
 };
 
 use super::invalid;
-use std::os::windows::ffi::OsStrExt;
 
 struct Token(HANDLE);
 
