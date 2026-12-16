@@ -33,6 +33,10 @@ pub struct Args {
     #[arg(long, conflicts_with = "select")]
     pub select_all: bool,
 
+    /// Require the asset name to contain every comma-separated keyword
+    #[arg(long, value_name = "KEYWORDS")]
+    pub include: Option<String>,
+
     #[arg(long)]
     pub exclude: Option<String>,
 
@@ -242,6 +246,18 @@ mod tests {
     fn test_no_ext_filter_parses_as_true() {
         let args = Args::parse_from(["grd", "owner/repo", "--no-ext-filter"]);
         assert!(args.no_ext_filter);
+    }
+
+    #[test]
+    fn test_include_defaults_to_none() {
+        let args = Args::parse_from(["grd", "owner/repo"]);
+        assert!(args.include.is_none());
+    }
+
+    #[test]
+    fn test_include_flag_parses() {
+        let args = Args::parse_from(["grd", "owner/repo", "--include", "fff-mcp"]);
+        assert_eq!(args.include.as_deref(), Some("fff-mcp"));
     }
 
     #[test]

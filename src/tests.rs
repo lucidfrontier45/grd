@@ -29,7 +29,7 @@ fn test_select_asset_from_real_repo() {
     let os = env::consts::OS;
     let arch = env::consts::ARCH;
 
-    match find_asset(&release.assets, os, arch, None, false) {
+    match find_asset(&release.assets, os, arch, None, None, false) {
         Selection::Exact(asset) => println!("Selected asset for {}-{}: {}", os, arch, asset.name),
         Selection::Multiple(matches) => println!("{} matches for {}-{}", matches.len(), os, arch),
         Selection::None => println!("No match for {}-{}", os, arch),
@@ -84,7 +84,7 @@ fn test_fd_real_repo_linux_x86_64_no_arm_artifact() {
     let agent = configure_agent(&ua, token.as_deref());
 
     let release = fetch_release_info(&agent, "sharkdp/fd", Some("v10.4.2")).unwrap();
-    let result = find_asset(&release.assets, "linux", "x86_64", None, false);
+    let result = find_asset(&release.assets, "linux", "x86_64", None, None, false);
 
     let is_arm = |name: &str| {
         let n = name.to_lowercase();
@@ -119,6 +119,32 @@ fn test_fd_real_repo_linux_x86_64_no_arm_artifact() {
     }
 }
 
+/// Issue #42 regression against the real dmtrKovalenko/fff release:
+/// `--include fff-mcp` must pick the mcp executable instead of the fff-c zip.
+#[test]
+fn test_fff_real_repo_include_selects_mcp() {
+    let ua = format!("lucidfrontier45/grd-{}", env!("CARGO_PKG_VERSION"));
+    let token = get_auth_token(None);
+    let agent = configure_agent(&ua, token.as_deref());
+
+    let release = fetch_release_info(&agent, "dmtrKovalenko/fff", Some("v0.12.1")).unwrap();
+    let result = find_asset(
+        &release.assets,
+        "windows",
+        "x86_64",
+        Some("fff-mcp"),
+        None,
+        false,
+    );
+
+    match result {
+        Selection::Exact(asset) => {
+            assert_eq!(asset.name, "fff-mcp-x86_64-pc-windows-msvc.exe")
+        }
+        other => panic!("expected fff-mcp windows executable, got {other:?}"),
+    }
+}
+
 #[test]
 fn test_integration_download_extract_save() {
     let ua = format!("lucidfrontier45/grd-{}", env!("CARGO_PKG_VERSION"));
@@ -130,7 +156,7 @@ fn test_integration_download_extract_save() {
     let arch = env::consts::ARCH;
 
     // Skip if multiple or no matches
-    let asset = match find_asset(&release.assets, os, arch, None, false) {
+    let asset = match find_asset(&release.assets, os, arch, None, None, false) {
         Selection::Exact(a) => a,
         _ => {
             println!("Skipping test: no unique match for {}-{}", os, arch);
@@ -177,7 +203,7 @@ fn test_integration_download_extract_save_renamed() {
     let os = env::consts::OS;
     let arch = env::consts::ARCH;
 
-    let asset = match find_asset(&release.assets, os, arch, None, false) {
+    let asset = match find_asset(&release.assets, os, arch, None, None, false) {
         Selection::Exact(a) => a,
         _ => {
             println!("Skipping test: no unique match for {}-{}", os, arch);

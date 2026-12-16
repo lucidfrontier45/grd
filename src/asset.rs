@@ -516,6 +516,25 @@ pub enum AssetSelection {
     Multiple(Vec<Asset>),
 }
 
+/// Platform-independent filters shared by every selection mode, parsed once
+/// from the CLI options.
+#[derive(Debug, Clone, Default)]
+struct StaticFilters {
+    include: Vec<String>,
+    exclude: Vec<String>,
+    no_ext_filter: bool,
+}
+
+impl StaticFilters {
+    fn from_options(include: Option<&str>, exclude: Option<&str>, no_ext_filter: bool) -> Self {
+        Self {
+            include: parse_keyword_list(include),
+            exclude: parse_keyword_list(exclude),
+            no_ext_filter,
+        }
+    }
+}
+
 /// Filter `assets` by platform, then try to pick a single best match.
 ///
 /// Returns the full candidate list and, when one asset clearly wins the
@@ -525,18 +544,15 @@ fn resolve_candidates<'a>(
     assets: &'a [Asset],
     os: &str,
     arch: &str,
-    exclude: Option<&str>,
-    no_ext_filter: bool,
+    filters: &StaticFilters,
 ) -> (Vec<&'a Asset>, Option<Asset>) {
-    let blacklist = parse_blacklist(exclude);
     let (normalized_os, effective_arch) = matching_platform(os, arch);
 
     let matches = collect_matches(
         assets,
-        &blacklist,
+        filters,
         &normalized_os,
         &Some(effective_arch.clone()),
-        no_ext_filter,
     );
 
     if let Some(asset) = best_unique_match(&matches, &normalized_os, &effective_arch) {
@@ -561,10 +577,21 @@ pub fn find_asset(
     assets: &[Asset],
     os: &str,
     arch: &str,
+    include: Option<&str>,
     exclude: Option<&str>,
     no_ext_filter: bool,
 ) -> Selection {
-    let (matches, winner) = resolve_candidates(assets, os, arch, exclude, no_ext_filter);
+    let filters = StaticFilters::from_options(include, exclude, no_ext_filter);
+    find_asset_with_filters(assets, os, arch, &filters)
+}
+
+fn find_asset_with_filters(
+    assets: &[Asset],
+    os: &str,
+    arch: &str,
+    filters: &StaticFilters,
+) -> Selection {
+    let (matches, winner) = resolve_candidates(assets, os, arch, filters);
 
     if let Some(asset) = winner {
         return Selection::Exact(asset);
@@ -585,11 +612,35 @@ fn matching_platform(os: &str, arch: &str) -> (String, String) {
     (normalized_os, effective_arch)
 }
 
-/// `--exclude` words, trimmed and lowercased.
-fn parse_blacklist(exclude: Option<&str>) -> Vec<String> {
-    exclude.map_or_else(Vec::new, |s| {
-        s.split(',').map(|w| w.trim().to_lowercase()).collect()
+/// Comma-separated words, trimmed, lowercased, and with empty entries dropped.
+fn parse_keyword_list(input: Option<&str>) -> Vec<String> {
+    input.map_or_else(Vec::new, |s| {
+        s.split(',')
+            .map(|w| w.trim().to_lowercase())
+            .filter(|w| !w.is_empty())
+            .collect()
     })
+}
+
+/// Reject `--include` values with no usable keyword, and conflicting filters:
+/// when an `--exclude` word is a substring of an `--include` word, every asset
+/// that can satisfy `--include` is guaranteed to be excluded.
+pub fn validate_filter_conflicts(include: Option<&str>, exclude: Option<&str>) -> Result<()> {
+    let include_words = parse_keyword_list(include);
+    if include.is_some() && include_words.is_empty() {
+        bail!("--include must contain at least one non-empty keyword");
+    }
+    let exclude_words = parse_keyword_list(exclude);
+    for included in &include_words {
+        for excluded in &exclude_words {
+            if included.contains(excluded) {
+                bail!(
+                    "Conflicting filters: --include '{included}' is always excluded by --exclude '{excluded}'"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn select_asset(
@@ -597,14 +648,17 @@ pub fn select_asset(
     os: &str,
     arch: &str,
     mode: SelectMode,
+    include: Option<&str>,
     exclude: Option<&str>,
     no_ext_filter: bool,
 ) -> Result<AssetSelection> {
+    validate_filter_conflicts(include, exclude)?;
+    let filters = StaticFilters::from_options(include, exclude, no_ext_filter);
     ensure_interactive_input(mode)?;
     match mode {
-        SelectMode::All => select_interactive_all(assets, os, arch, exclude, no_ext_filter),
-        SelectMode::Filtered => select_filtered(assets, os, arch, exclude, no_ext_filter),
-        SelectMode::Default => select_default(assets, os, arch, exclude, no_ext_filter),
+        SelectMode::All => select_interactive_all(assets, os, arch, &filters),
+        SelectMode::Filtered => select_filtered(assets, os, arch, &filters),
+        SelectMode::Default => select_default(assets, os, arch, &filters),
     }
 }
 
@@ -631,18 +685,15 @@ fn select_interactive_all(
     assets: &[Asset],
     os: &str,
     arch: &str,
-    exclude: Option<&str>,
-    no_ext_filter: bool,
+    filters: &StaticFilters,
 ) -> Result<AssetSelection> {
     let (normalized_os, effective_arch) = matching_platform(os, arch);
-    let blacklist = parse_blacklist(exclude);
     let selected = interactive_select(
         assets,
-        &blacklist,
+        filters,
         &normalized_os,
         &effective_arch,
         "Select an asset:",
-        no_ext_filter,
     )?;
     Ok(AssetSelection::Single(selected))
 }
@@ -652,11 +703,10 @@ fn select_filtered(
     assets: &[Asset],
     os: &str,
     arch: &str,
-    exclude: Option<&str>,
-    no_ext_filter: bool,
+    filters: &StaticFilters,
 ) -> Result<AssetSelection> {
     let (normalized_os, effective_arch) = matching_platform(os, arch);
-    let mut matches = resolve_candidates(assets, os, arch, exclude, no_ext_filter).0;
+    let mut matches = resolve_candidates(assets, os, arch, filters).0;
     if matches.is_empty() {
         bail!("No matching asset found for {normalized_os}-{effective_arch}");
     }
@@ -672,11 +722,10 @@ fn select_default(
     assets: &[Asset],
     os: &str,
     arch: &str,
-    exclude: Option<&str>,
-    no_ext_filter: bool,
+    filters: &StaticFilters,
 ) -> Result<AssetSelection> {
     let (normalized_os, effective_arch) = matching_platform(os, arch);
-    match find_asset(assets, os, arch, exclude, no_ext_filter) {
+    match find_asset_with_filters(assets, os, arch, filters) {
         Selection::Exact(asset) => Ok(AssetSelection::Single(asset)),
         Selection::Multiple(matches) => Ok(AssetSelection::Multiple(sorted_clones(
             &matches,
@@ -696,11 +745,10 @@ fn sorted_clones(matches: &[Asset], os: &str, arch: &str) -> Vec<Asset> {
 
 fn interactive_select(
     assets: &[Asset],
-    blacklist: &[String],
+    filters: &StaticFilters,
     normalized_os: &str,
     effective_arch: &str,
     prompt: &str,
-    no_ext_filter: bool,
 ) -> Result<Asset> {
     if !io::stdin().is_terminal() {
         bail!("Cannot select asset in non-terminal environment");
@@ -709,7 +757,7 @@ fn interactive_select(
         .iter()
         .filter(|a| {
             let name = a.name.to_lowercase();
-            passes_static_filters(&name, blacklist, no_ext_filter)
+            passes_static_filters(&name, filters)
         })
         .collect();
     if all_assets.is_empty() {
@@ -724,29 +772,30 @@ fn interactive_select(
 
 fn collect_matches<'a>(
     assets: &'a [Asset],
-    blacklist: &[String],
+    filters: &StaticFilters,
     normalized_os: &str,
     effective_arch: &Option<String>,
-    no_ext_filter: bool,
 ) -> Vec<&'a Asset> {
     assets
         .iter()
         .filter(|a| {
             let name = a.name.to_lowercase();
-            is_candidate(
-                &name,
-                blacklist,
-                no_ext_filter,
-                normalized_os,
-                effective_arch.as_deref(),
-            )
+            is_candidate(&name, filters, normalized_os, effective_arch.as_deref())
         })
         .collect()
 }
 
 /// True when `name` survives the platform-independent filters.
-fn passes_static_filters(name: &str, blacklist: &[String], no_ext_filter: bool) -> bool {
-    (no_ext_filter || is_allowed_by_extension(name)) && !is_blacklisted(name, blacklist)
+fn passes_static_filters(name: &str, filters: &StaticFilters) -> bool {
+    (filters.no_ext_filter || is_allowed_by_extension(name))
+        && !is_blacklisted(name, &filters.exclude)
+        && has_all_included_words(name, &filters.include)
+}
+
+/// True when `name` contains every include keyword. Entries are matched
+/// verbatim against the lowercased name (callers lowercase entries).
+fn has_all_included_words(name: &str, include: &[String]) -> bool {
+    include.iter().all(|word| name.contains(word))
 }
 
 /// True when `name` contains any blacklist entry. Entries are matched
@@ -756,16 +805,8 @@ fn is_blacklisted(name: &str, blacklist: &[String]) -> bool {
 }
 
 /// True when `name` survives all filters and names the target platform.
-fn is_candidate(
-    name: &str,
-    blacklist: &[String],
-    no_ext_filter: bool,
-    os: &str,
-    arch: Option<&str>,
-) -> bool {
-    passes_static_filters(name, blacklist, no_ext_filter)
-        && os_matches(name, os)
-        && arch_matches(name, os, arch)
+fn is_candidate(name: &str, filters: &StaticFilters, os: &str, arch: Option<&str>) -> bool {
+    passes_static_filters(name, filters) && os_matches(name, os) && arch_matches(name, os, arch)
 }
 
 /// True when `name` names `os` for the candidate filter (see [`OS_ALIASES`]).
@@ -896,7 +937,7 @@ mod tests {
             size: 1024,
         }];
 
-        let result = find_asset(&assets, "win32", "x86_64", None, false);
+        let result = find_asset(&assets, "win32", "x86_64", None, None, false);
         assert!(
             matches!(result, Selection::None),
             "darwin assets should NOT match win32"
@@ -912,7 +953,7 @@ mod tests {
             size: 1024,
         }];
 
-        let result = find_asset(&assets, "win64", "x86_64", None, false);
+        let result = find_asset(&assets, "win64", "x86_64", None, None, false);
         assert!(
             matches!(result, Selection::None),
             "darwin assets should NOT match win64"
@@ -928,7 +969,7 @@ mod tests {
             size: 1024,
         }];
 
-        let result = find_asset(&assets, "linux", "x86_64", None, false);
+        let result = find_asset(&assets, "linux", "x86_64", None, None, false);
         assert!(
             matches!(result, Selection::None),
             "loong64 assets should NOT match x86_64"
@@ -944,7 +985,7 @@ mod tests {
             size: 1024,
         }];
 
-        let result = find_asset(&assets, "linux", "loong64", None, false);
+        let result = find_asset(&assets, "linux", "loong64", None, None, false);
         assert!(matches!(result, Selection::Exact(_)));
     }
 
@@ -1050,7 +1091,7 @@ mod tests {
             },
         ];
 
-        let result = find_asset(&assets, "linux", "x86_64", Some("gnu"), false);
+        let result = find_asset(&assets, "linux", "x86_64", None, Some("gnu"), false);
         match result {
             Selection::Exact(asset) => assert_eq!(asset.name, "app-x86_64-linux-musl.tar.gz"),
             _ => panic!("Expected Selection::Exact"),
@@ -1074,11 +1115,174 @@ mod tests {
             },
         ];
 
-        let result = find_asset(&assets, "linux", "x86_64", Some("musl"), false);
+        let result = find_asset(&assets, "linux", "x86_64", None, Some("musl"), false);
         match result {
             Selection::Exact(asset) => assert_eq!(asset.name, "app-x86_64-linux-gnu.tar.gz"),
             other => panic!("Expected Selection::Exact for the gnu asset, got {other:?}"),
         }
+    }
+
+    // --------------- --include keyword filter tests ---------------
+
+    fn fff_v0_12_1_windows_assets() -> Vec<Asset> {
+        [
+            "fff-c-aarch64-pc-windows-msvc.tar.gz",
+            "fff-c-aarch64-pc-windows-msvc.zip",
+            "fff-c-x86_64-pc-windows-msvc.tar.gz",
+            "fff-c-x86_64-pc-windows-msvc.tar.gz.sha256",
+            "fff-c-x86_64-pc-windows-msvc.zip",
+            "fff-c-x86_64-pc-windows-msvc.zip.sha256",
+            "fff-mcp-aarch64-pc-windows-msvc.exe",
+            "fff-mcp-x86_64-pc-windows-msvc.exe",
+            "fff-mcp-x86_64-pc-windows-msvc.exe.sha256",
+            "aarch64-pc-windows-msvc.dll",
+            "c-lib-x86_64-pc-windows-msvc.dll",
+        ]
+        .iter()
+        .map(|name| asset(name))
+        .collect()
+    }
+
+    #[test]
+    fn test_include_selects_fff_mcp_over_zip_preference() {
+        let assets = fff_v0_12_1_windows_assets();
+
+        // Without --include, the lone zip wins the tie-break (issue #42).
+        let result = find_asset(&assets, "windows", "x86_64", None, None, false);
+        match result {
+            Selection::Exact(asset) => assert_eq!(asset.name, "fff-c-x86_64-pc-windows-msvc.zip"),
+            other => panic!("Expected the fff-c zip by default, got {other:?}"),
+        }
+
+        // With --include fff-mcp, only the mcp executable remains.
+        let result = find_asset(&assets, "windows", "x86_64", Some("fff-mcp"), None, false);
+        match result {
+            Selection::Exact(asset) => {
+                assert_eq!(asset.name, "fff-mcp-x86_64-pc-windows-msvc.exe")
+            }
+            other => panic!("Expected the fff-mcp executable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_include_requires_all_keywords_and_is_case_insensitive() {
+        let assets = vec![
+            asset("app-tool-linux-x86_64.tar.gz"),
+            asset("app-cli-linux-x86_64.tar.gz"),
+        ];
+
+        let result = find_asset(&assets, "linux", "x86_64", Some("APP, Tool"), None, false);
+        match result {
+            Selection::Exact(asset) => assert_eq!(asset.name, "app-tool-linux-x86_64.tar.gz"),
+            other => panic!("Expected app-tool, got {other:?}"),
+        }
+
+        let result = find_asset(&assets, "linux", "x86_64", Some("app,missing"), None, false);
+        assert!(matches!(result, Selection::None));
+    }
+
+    #[test]
+    fn test_include_applies_in_shared_static_filters() {
+        let filters = StaticFilters::from_options(Some("FFF-MCP"), Some("sha256"), false);
+        assert!(passes_static_filters(
+            "fff-mcp-x86_64-pc-windows-msvc.exe",
+            &filters
+        ));
+        assert!(!passes_static_filters(
+            "fff-c-x86_64-pc-windows-msvc.zip",
+            &filters
+        ));
+        assert!(!passes_static_filters(
+            "fff-mcp-x86_64-pc-windows-msvc.exe.sha256",
+            &filters
+        ));
+
+        let assets = vec![
+            asset("fff-mcp-x86_64-pc-windows-msvc.exe"),
+            asset("fff-c-x86_64-pc-windows-msvc.zip"),
+        ];
+        let matches = collect_matches(&assets, &filters, "windows", &Some("x86_64".to_string()));
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].name, "fff-mcp-x86_64-pc-windows-msvc.exe");
+    }
+
+    #[test]
+    fn test_include_combines_with_exclude() {
+        let assets = vec![
+            asset("app-alpha-linux-x86_64.tar.gz"),
+            asset("app-alpha-debug-linux-x86_64.tar.gz"),
+            asset("app-beta-linux-x86_64.tar.gz"),
+        ];
+
+        let result = find_asset(
+            &assets,
+            "linux",
+            "x86_64",
+            Some("alpha"),
+            Some("debug"),
+            false,
+        );
+        match result {
+            Selection::Exact(asset) => assert_eq!(asset.name, "app-alpha-linux-x86_64.tar.gz"),
+            other => panic!("Expected app-alpha, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_validate_filter_conflicts_rejects_exclude_covering_include() {
+        let err = validate_filter_conflicts(Some("fff-mcp"), Some("mcp")).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("--include 'fff-mcp'"), "got: {msg}");
+        assert!(msg.contains("--exclude 'mcp'"), "got: {msg}");
+
+        assert!(validate_filter_conflicts(Some("FFF-MCP"), Some("Mcp")).is_err());
+        assert!(validate_filter_conflicts(Some("mcp"), Some("mcp")).is_err());
+    }
+
+    #[test]
+    fn test_validate_filter_conflicts_allows_unrelated_or_other_direction() {
+        assert!(validate_filter_conflicts(Some("mcp"), Some("fff-mcp")).is_ok());
+        assert!(validate_filter_conflicts(Some("fff-mcp, mcp"), Some("gnu")).is_ok());
+        assert!(validate_filter_conflicts(None, Some("mcp")).is_ok());
+        assert!(validate_filter_conflicts(Some("mcp"), None).is_ok());
+    }
+
+    #[test]
+    fn test_validate_filter_conflicts_rejects_empty_include() {
+        let err = validate_filter_conflicts(Some(" , "), None).unwrap_err();
+        assert!(err.to_string().contains("--include"));
+        assert!(validate_filter_conflicts(None, Some(",,")).is_ok());
+    }
+
+    #[test]
+    fn test_select_asset_applies_include_and_rejects_conflict() {
+        let assets = fff_v0_12_1_windows_assets();
+        let selection = select_asset(
+            &assets,
+            "windows",
+            "x86_64",
+            SelectMode::Default,
+            Some("fff-mcp"),
+            None,
+            false,
+        )
+        .expect("include should resolve the mcp executable");
+        let AssetSelection::Single(asset) = selection else {
+            panic!("expected a single asset");
+        };
+        assert_eq!(asset.name, "fff-mcp-x86_64-pc-windows-msvc.exe");
+
+        let err = select_asset(
+            &assets,
+            "windows",
+            "x86_64",
+            SelectMode::Default,
+            Some("fff-mcp"),
+            Some("mcp"),
+            false,
+        )
+        .expect_err("conflicting filters must be rejected");
+        assert!(err.to_string().contains("Conflicting filters"));
     }
 
     #[test]
@@ -1153,7 +1357,7 @@ mod tests {
                 },
             ];
 
-            match find_asset(&assets, "linux", arch, None, false) {
+            match find_asset(&assets, "linux", arch, None, None, false) {
                 Selection::Exact(asset) => {
                     assert_eq!(asset.name, format!("app-{arch}-unknown-linux-musl.tar.gz"));
                 }
@@ -1209,7 +1413,7 @@ mod tests {
             },
         ];
 
-        let result = find_asset(&assets, "linux", "x86_64", None, false);
+        let result = find_asset(&assets, "linux", "x86_64", None, None, false);
         assert!(matches!(result, Selection::Multiple(_)));
     }
 
@@ -1232,7 +1436,7 @@ mod tests {
             },
         ];
 
-        match find_asset(&assets, "linux", "x86_64", None, false) {
+        match find_asset(&assets, "linux", "x86_64", None, None, false) {
             Selection::Exact(asset) => assert_eq!(asset.name, "app-x86_64-linux.zip"),
             other => panic!("expected the zip asset, got {other:?}"),
         }
@@ -1273,7 +1477,7 @@ mod tests {
                 },
             ];
 
-            match find_asset(&assets, "linux", "x86_64", None, false) {
+            match find_asset(&assets, "linux", "x86_64", None, None, false) {
                 Selection::Exact(asset) => assert_eq!(
                     asset.name, "app-x86_64-linux.zip",
                     "{loser} should lose to the zip"
@@ -1300,7 +1504,7 @@ mod tests {
             },
         ];
 
-        match find_asset(&assets, "windows", "x86_64", None, false) {
+        match find_asset(&assets, "windows", "x86_64", None, None, false) {
             Selection::Exact(asset) => assert_eq!(asset.name, "app-windows-x86_64.zip"),
             other => panic!("expected the zip asset, got {other:?}"),
         }
@@ -1325,7 +1529,7 @@ mod tests {
             },
         ];
 
-        match find_asset(&assets, "linux", "x86_64", None, false) {
+        match find_asset(&assets, "linux", "x86_64", None, None, false) {
             Selection::Exact(asset) => assert_eq!(asset.name, "app-x86_64-linux-musl.tar.gz"),
             other => panic!("expected the musl tar.gz, got {other:?}"),
         }
@@ -1350,7 +1554,7 @@ mod tests {
             },
         ];
 
-        match find_asset(&assets, "linux", "x86_64", None, false) {
+        match find_asset(&assets, "linux", "x86_64", None, None, false) {
             Selection::Exact(asset) => assert_eq!(asset.name, "app-x86_64-linux.tar.gz"),
             other => panic!("expected the precise tar.gz, got {other:?}"),
         }
@@ -1373,7 +1577,7 @@ mod tests {
             },
         ];
 
-        let result = find_asset(&assets, "linux", "x86_64", None, false);
+        let result = find_asset(&assets, "linux", "x86_64", None, None, false);
         assert!(
             matches!(result, Selection::Multiple(_)),
             "without a zip the tie must stay ambiguous, got {result:?}"
@@ -1397,7 +1601,7 @@ mod tests {
             },
         ];
 
-        let result = find_asset(&assets, "linux", "x86_64", None, false);
+        let result = find_asset(&assets, "linux", "x86_64", None, None, false);
         assert!(
             matches!(result, Selection::Multiple(_)),
             "more than one zip is still ambiguous, got {result:?}"
@@ -1445,7 +1649,7 @@ mod tests {
             },
         ];
 
-        let result = find_asset(&assets, "linux", "amd64", None, false);
+        let result = find_asset(&assets, "linux", "amd64", None, None, false);
         match result {
             Selection::Exact(asset) => {
                 assert_eq!(asset.name, "golangci-lint-2.12.2-linux-amd64.tar.gz")
@@ -1471,7 +1675,7 @@ mod tests {
             },
         ];
 
-        let result = find_asset(&assets, "windows", "amd64", None, false);
+        let result = find_asset(&assets, "windows", "amd64", None, None, false);
         match result {
             Selection::Exact(asset) => {
                 assert_eq!(asset.name, "golangci-lint-2.12.2-windows-amd64.zip")
@@ -1497,7 +1701,7 @@ mod tests {
             },
         ];
 
-        let result = find_asset(&assets, "win64", "amd64", None, false);
+        let result = find_asset(&assets, "win64", "amd64", None, None, false);
         match result {
             Selection::Exact(asset) => {
                 assert_eq!(asset.name, "golangci-lint-2.12.2-win64.zip")
@@ -1523,7 +1727,7 @@ mod tests {
             },
         ];
 
-        let result = find_asset(&assets, "windows", "x86_64", None, false);
+        let result = find_asset(&assets, "windows", "x86_64", None, None, false);
         assert!(
             matches!(result, Selection::None),
             "darwin assets should NOT match Windows"
@@ -1539,7 +1743,7 @@ mod tests {
             size: 1024,
         }];
 
-        let result = find_asset(&assets, "win", "x86_64", None, false);
+        let result = find_asset(&assets, "win", "x86_64", None, None, false);
         assert!(
             matches!(result, Selection::None),
             "darwin assets should NOT match even with 'win' alias"
@@ -1649,7 +1853,7 @@ mod tests {
             size: 1024,
         }];
 
-        let result = find_asset(&assets, "win", "x86_64", None, false);
+        let result = find_asset(&assets, "win", "x86_64", None, None, false);
         match result {
             Selection::Exact(asset) => assert_eq!(asset.name, "app-win-x86_64.zip"),
             _ => panic!("Expected Selection::Exact"),
@@ -1665,7 +1869,7 @@ mod tests {
             size: 1024,
         }];
 
-        let result = find_asset(&assets, "win32", "x86_64", None, false);
+        let result = find_asset(&assets, "win32", "x86_64", None, None, false);
         match result {
             Selection::Exact(asset) => assert_eq!(asset.name, "app-win32-x86_64.exe"),
             _ => panic!("Expected Selection::Exact"),
@@ -1681,7 +1885,7 @@ mod tests {
             size: 1024,
         }];
 
-        let result = find_asset(&assets, "win64", "x86_64", None, false);
+        let result = find_asset(&assets, "win64", "x86_64", None, None, false);
         match result {
             Selection::Exact(asset) => assert_eq!(asset.name, "app-win64-x86_64.zip"),
             _ => panic!("Expected Selection::Exact"),
@@ -1711,7 +1915,7 @@ mod tests {
             },
         ];
 
-        let result = find_asset(&assets, "win", "x86_64", None, false);
+        let result = find_asset(&assets, "win", "x86_64", None, None, false);
         match result {
             Selection::Exact(asset) => assert_eq!(asset.name, "app-win64-x86_64.zip"),
             _ => panic!("Expected Selection::Exact with win64, got Multiple"),
@@ -1753,7 +1957,7 @@ mod tests {
             size: 1024,
         }];
 
-        let result = find_asset(&assets, "linux", "x86_64", None, false);
+        let result = find_asset(&assets, "linux", "x86_64", None, None, false);
         match result {
             Selection::Exact(asset) => assert_eq!(asset.name, "app-linux-x86_64.tar.gz"),
             _ => panic!("Expected Selection::Exact"),
@@ -1777,7 +1981,7 @@ mod tests {
             },
         ];
 
-        let result = find_asset(&assets, "windows", "x86_64", None, false);
+        let result = find_asset(&assets, "windows", "x86_64", None, None, false);
         match result {
             Selection::Exact(asset) => assert_eq!(asset.name, "upx-4.2.4-win64.zip"),
             _ => panic!("Expected Selection::Exact"),
@@ -1793,7 +1997,7 @@ mod tests {
             size: 1024,
         }];
 
-        let result = find_asset(&assets, "windows", "x86_64", None, false);
+        let result = find_asset(&assets, "windows", "x86_64", None, None, false);
         match result {
             Selection::Exact(asset) => assert_eq!(asset.name, "upx-4.2.4-win32.zip"),
             _ => panic!("Expected Selection::Exact"),
@@ -1809,7 +2013,7 @@ mod tests {
             size: 1024,
         }];
 
-        let result = find_asset(&assets, "windows", "x86_64", None, false);
+        let result = find_asset(&assets, "windows", "x86_64", None, None, false);
         match result {
             Selection::Exact(asset) => assert_eq!(asset.name, "upx-4.2.4-win64.zip"),
             _ => panic!("Expected Selection::Exact"),
@@ -1883,7 +2087,7 @@ mod tests {
             browser_download_url: "https://example.com/app.tar.gz".to_string(),
             size: 1024,
         }];
-        let result = find_asset(&assets, "linux", "x86_64", None, false);
+        let result = find_asset(&assets, "linux", "x86_64", None, None, false);
         match result {
             Selection::Exact(asset) => assert_eq!(asset.name, "app-linux.tar.gz"),
             _ => panic!("Expected Selection::Exact"),
@@ -1898,7 +2102,7 @@ mod tests {
             browser_download_url: "https://example.com/app.tar.gz".to_string(),
             size: 1024,
         }];
-        let result = find_asset(&assets, "linux", "aarch64", None, false);
+        let result = find_asset(&assets, "linux", "aarch64", None, None, false);
         assert!(matches!(result, Selection::None));
     }
 
@@ -1910,7 +2114,7 @@ mod tests {
             browser_download_url: "https://example.com/app.tar.gz".to_string(),
             size: 1024,
         }];
-        let result = find_asset(&assets, "macos", "aarch64", None, false);
+        let result = find_asset(&assets, "macos", "aarch64", None, None, false);
         match result {
             Selection::Exact(asset) => assert_eq!(asset.name, "app-macos.tar.gz"),
             _ => panic!("Expected Selection::Exact"),
@@ -1925,7 +2129,7 @@ mod tests {
             browser_download_url: "https://example.com/app.tar.gz".to_string(),
             size: 1024,
         }];
-        let result = find_asset(&assets, "macos", "x86_64", None, false);
+        let result = find_asset(&assets, "macos", "x86_64", None, None, false);
         assert!(
             matches!(result, Selection::None),
             "macos default is aarch64, not x86_64"
@@ -1940,7 +2144,7 @@ mod tests {
             browser_download_url: "https://example.com/app.zip".to_string(),
             size: 1024,
         }];
-        let result = find_asset(&assets, "windows", "x86_64", None, false);
+        let result = find_asset(&assets, "windows", "x86_64", None, None, false);
         match result {
             Selection::Exact(asset) => assert_eq!(asset.name, "app-win.zip"),
             _ => panic!("Expected Selection::Exact"),
@@ -1963,7 +2167,7 @@ mod tests {
                 size: 1024,
             },
         ];
-        let result = find_asset(&assets, "linux", "x86_64", None, false);
+        let result = find_asset(&assets, "linux", "x86_64", None, None, false);
         match result {
             Selection::Exact(asset) => assert_eq!(asset.name, "app-linux-x86_64.tar.gz"),
             _ => panic!("Expected Selection::Exact"),
@@ -1978,7 +2182,7 @@ mod tests {
             browser_download_url: "https://example.com/app-i386.tar.gz".to_string(),
             size: 1024,
         }];
-        let result = find_asset(&assets, "linux", "x86_64", None, false);
+        let result = find_asset(&assets, "linux", "x86_64", None, None, false);
         assert!(
             matches!(result, Selection::None),
             "i386 has explicit arch, should NOT match x86_64"
@@ -1993,7 +2197,7 @@ mod tests {
             browser_download_url: "https://example.com/app-zip.zip".to_string(),
             size: 1024,
         }];
-        let result = find_asset(&assets, "win32", "x86_64", None, false);
+        let result = find_asset(&assets, "win32", "x86_64", None, None, false);
         match result {
             Selection::Exact(asset) => assert_eq!(asset.name, "app-win.zip"),
             _ => panic!("Expected Selection::Exact"),
@@ -2008,7 +2212,7 @@ mod tests {
             browser_download_url: "https://example.com/app.tar.gz".to_string(),
             size: 1024,
         }];
-        let result = find_asset(&assets, "windows", "x86_64", None, false);
+        let result = find_asset(&assets, "windows", "x86_64", None, None, false);
         assert!(
             matches!(result, Selection::None),
             "darwin asset should not match windows"
@@ -2126,7 +2330,7 @@ mod tests {
                 size: 64,
             },
         ];
-        let result = find_asset(&assets, "linux", "x86_64", None, false);
+        let result = find_asset(&assets, "linux", "x86_64", None, None, false);
         match result {
             Selection::Exact(asset) => {
                 assert_eq!(asset.name, "app-linux-x86_64.tar.gz");
@@ -2163,7 +2367,7 @@ mod tests {
                 size: 64,
             },
         ];
-        let result = find_asset(&assets, "linux", "x86_64", None, true);
+        let result = find_asset(&assets, "linux", "x86_64", None, None, true);
         match result {
             Selection::Multiple(matches) => {
                 let names: Vec<&str> = matches.iter().map(|a| a.name.as_str()).collect();
@@ -2184,7 +2388,7 @@ mod tests {
             size: 1024,
         }];
         assert!(matches!(
-            find_asset(&assets, "linux", "x86_64", None, false),
+            find_asset(&assets, "linux", "x86_64", None, None, false),
             Selection::None
         ));
     }
@@ -2197,7 +2401,7 @@ mod tests {
             browser_download_url: "https://example.com/app.dmg".to_string(),
             size: 1024,
         }];
-        let result = find_asset(&assets, "linux", "x86_64", None, true);
+        let result = find_asset(&assets, "linux", "x86_64", None, None, true);
         match result {
             Selection::Exact(asset) => assert_eq!(asset.name, "app-linux-x86_64.dmg"),
             _ => panic!("Expected Selection::Exact, got {result:?}"),
@@ -2218,7 +2422,7 @@ mod tests {
             // None is OS/arch-mismatch, not filter exclusion. With a different
             // OS/arch we cannot assert "not filtered" without seeing the matches
             // list, but we can assert the filter does not throw or panic.
-            let _ = find_asset(&assets, "linux", "x86_64", None, false);
+            let _ = find_asset(&assets, "linux", "x86_64", None, None, false);
         }
     }
 
@@ -2232,7 +2436,15 @@ mod tests {
         }];
         // Non-terminal + Selection::None path should bail; this validates the
         // signature accepts the new arg without breaking existing behavior.
-        let result = select_asset(&assets, "linux", "x86_64", SelectMode::Default, None, false);
+        let result = select_asset(
+            &assets,
+            "linux",
+            "x86_64",
+            SelectMode::Default,
+            None,
+            None,
+            false,
+        );
         assert!(result.is_err(), "expected Selection::None to bail");
     }
 
@@ -2245,8 +2457,16 @@ mod tests {
             size: 1024,
         }];
         // Non-terminal + Selection::Exact should succeed without prompting.
-        let result =
-            select_asset(&assets, "linux", "x86_64", SelectMode::Default, None, true).unwrap();
+        let result = select_asset(
+            &assets,
+            "linux",
+            "x86_64",
+            SelectMode::Default,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
         let AssetSelection::Single(asset) = result else {
             panic!("expected exact asset");
         };
@@ -2270,8 +2490,16 @@ mod tests {
             },
         ];
 
-        let result = select_asset(&assets, "linux", "x86_64", SelectMode::Default, None, false)
-            .expect("default multiple should return list");
+        let result = select_asset(
+            &assets,
+            "linux",
+            "x86_64",
+            SelectMode::Default,
+            None,
+            None,
+            false,
+        )
+        .expect("default multiple should return list");
         let AssetSelection::Multiple(matches) = result else {
             panic!("expected multiple assets");
         };
@@ -2292,6 +2520,7 @@ mod tests {
             "linux",
             "x86_64",
             SelectMode::Filtered,
+            None,
             None,
             false,
         )
@@ -2365,7 +2594,7 @@ mod tests {
     #[test]
     fn test_fd_release_linux_x86_64_never_selects_arm() {
         let assets = fd_v10_4_2_assets();
-        let result = find_asset(&assets, "linux", "x86_64", None, false);
+        let result = find_asset(&assets, "linux", "x86_64", None, None, false);
         match result {
             // The gnu and musl x86_64 linux builds used to tie; the musl bonus
             // now makes musl the unique winner, so this is an Exact match and
@@ -2391,7 +2620,7 @@ mod tests {
         }];
         assert!(
             matches!(
-                find_asset(&assets, "linux", "x86_64", None, false),
+                find_asset(&assets, "linux", "x86_64", None, None, false),
                 Selection::None
             ),
             "arm-unknown-linux-gnueabihf is 32-bit ARM and must not satisfy linux/x86_64"
@@ -2408,7 +2637,7 @@ mod tests {
         }];
         assert!(
             matches!(
-                find_asset(&assets, "linux", "x86_64", None, false),
+                find_asset(&assets, "linux", "x86_64", None, None, false),
                 Selection::None
             ),
             "arm-unknown-linux-musleabihf is 32-bit ARM and must not satisfy linux/x86_64"
@@ -2426,7 +2655,7 @@ mod tests {
         }];
         assert!(
             matches!(
-                find_asset(&assets, "linux", "aarch64", None, false),
+                find_asset(&assets, "linux", "aarch64", None, None, false),
                 Selection::None
             ),
             "32-bit arm must not satisfy aarch64 either"
@@ -2473,16 +2702,15 @@ mod tests {
         no_ext_filter: bool,
     ) -> Vec<String> {
         let assets: Vec<Asset> = names.iter().map(|n| asset(n)).collect();
-        collect_matches(
-            &assets,
-            blacklist,
-            os,
-            &arch.map(|a| a.to_string()),
+        let filters = StaticFilters {
+            include: Vec::new(),
+            exclude: blacklist.to_vec(),
             no_ext_filter,
-        )
-        .into_iter()
-        .map(|a| a.name.clone())
-        .collect()
+        };
+        collect_matches(&assets, &filters, os, &arch.map(|a| a.to_string()))
+            .into_iter()
+            .map(|a| a.name.clone())
+            .collect()
     }
 
     fn collect_names(names: &[&str], os: &str, arch: &str) -> Vec<String> {

@@ -66,6 +66,7 @@ fn resolve_out_name(args: &Args, repo: &str, asset_name: &str, os: &str) -> Stri
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    asset::validate_filter_conflicts(args.include.as_deref(), args.exclude.as_deref())?;
 
     // No env file is loaded implicitly; only the explicitly requested one.
     if let Some(env_file) = args.env_file.as_deref() {
@@ -446,6 +447,7 @@ fn pick_asset(
         os,
         arch,
         select_mode(args),
+        args.include.as_deref(),
         args.exclude.as_deref(),
         args.no_ext_filter,
     )
