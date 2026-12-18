@@ -573,6 +573,9 @@ fn resolve_candidates<'a>(
     (matches, None)
 }
 
+/// Filter `assets` by platform and pick a best match.
+///
+/// Rejects the same invalid filter inputs as [`select_asset`].
 pub fn find_asset(
     assets: &[Asset],
     os: &str,
@@ -580,9 +583,10 @@ pub fn find_asset(
     include: Option<&str>,
     exclude: Option<&str>,
     no_ext_filter: bool,
-) -> Selection {
+) -> Result<Selection> {
+    validate_filter_conflicts(include, exclude)?;
     let filters = StaticFilters::from_options(include, exclude, no_ext_filter);
-    find_asset_with_filters(assets, os, arch, &filters)
+    Ok(find_asset_with_filters(assets, os, arch, &filters))
 }
 
 fn find_asset_with_filters(
@@ -855,6 +859,18 @@ fn has_windows_word_token(name: &str, arch: &str, os: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Unwraps filter validation for tests that only exercise asset matching.
+    fn find_asset(
+        assets: &[Asset],
+        os: &str,
+        arch: &str,
+        include: Option<&str>,
+        exclude: Option<&str>,
+        no_ext_filter: bool,
+    ) -> Selection {
+        super::find_asset(assets, os, arch, include, exclude, no_ext_filter).unwrap()
+    }
 
     #[test]
     fn test_normalize_os_valid() {
@@ -1252,6 +1268,26 @@ mod tests {
         let err = validate_filter_conflicts(Some(" , "), None).unwrap_err();
         assert!(err.to_string().contains("--include"));
         assert!(validate_filter_conflicts(None, Some(",,")).is_ok());
+    }
+
+    #[test]
+    fn test_find_asset_rejects_invalid_filters() {
+        let assets = fff_v0_12_1_windows_assets();
+
+        let err = super::find_asset(&assets, "windows", "x86_64", Some(" , "), None, false)
+            .expect_err("empty include must be rejected");
+        assert!(err.to_string().contains("--include"));
+
+        let err = super::find_asset(
+            &assets,
+            "windows",
+            "x86_64",
+            Some("fff-mcp"),
+            Some("mcp"),
+            false,
+        )
+        .expect_err("conflicting filters must be rejected");
+        assert!(err.to_string().contains("Conflicting filters"));
     }
 
     #[test]

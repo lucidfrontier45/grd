@@ -29,7 +29,7 @@ fn test_select_asset_from_real_repo() {
     let os = env::consts::OS;
     let arch = env::consts::ARCH;
 
-    match find_asset(&release.assets, os, arch, None, None, false) {
+    match find_asset(&release.assets, os, arch, None, None, false).unwrap() {
         Selection::Exact(asset) => println!("Selected asset for {}-{}: {}", os, arch, asset.name),
         Selection::Multiple(matches) => println!("{} matches for {}-{}", matches.len(), os, arch),
         Selection::None => println!("No match for {}-{}", os, arch),
@@ -84,7 +84,7 @@ fn test_fd_real_repo_linux_x86_64_no_arm_artifact() {
     let agent = configure_agent(&ua, token.as_deref());
 
     let release = fetch_release_info(&agent, "sharkdp/fd", Some("v10.4.2")).unwrap();
-    let result = find_asset(&release.assets, "linux", "x86_64", None, None, false);
+    let result = find_asset(&release.assets, "linux", "x86_64", None, None, false).unwrap();
 
     let is_arm = |name: &str| {
         let n = name.to_lowercase();
@@ -135,7 +135,8 @@ fn test_fff_real_repo_include_selects_mcp() {
         Some("fff-mcp"),
         None,
         false,
-    );
+    )
+    .unwrap();
 
     match result {
         Selection::Exact(asset) => {
@@ -156,7 +157,7 @@ fn test_integration_download_extract_save() {
     let arch = env::consts::ARCH;
 
     // Skip if multiple or no matches
-    let asset = match find_asset(&release.assets, os, arch, None, None, false) {
+    let asset = match find_asset(&release.assets, os, arch, None, None, false).unwrap() {
         Selection::Exact(a) => a,
         _ => {
             println!("Skipping test: no unique match for {}-{}", os, arch);
@@ -203,7 +204,7 @@ fn test_integration_download_extract_save_renamed() {
     let os = env::consts::OS;
     let arch = env::consts::ARCH;
 
-    let asset = match find_asset(&release.assets, os, arch, None, None, false) {
+    let asset = match find_asset(&release.assets, os, arch, None, None, false).unwrap() {
         Selection::Exact(a) => a,
         _ => {
             println!("Skipping test: no unique match for {}-{}", os, arch);
