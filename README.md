@@ -295,6 +295,21 @@ Note: `--no-ext-filter` only affects asset selection. The download/extraction
 pipeline still only knows the 5 allowlisted formats above; selecting an
 unrecognized format is the user's explicit opt-in.
 
+## Include Filter
+
+Use `--include` to require every selected asset name to contain all given
+keywords (comma-separated, case-insensitive substring match):
+
+```bash
+grd dmtrKovalenko/fff --include fff-mcp
+```
+
+The filter is applied before OS/arch scoring and in all selection modes
+(including `--select` and `--select-all`). It only affects asset selection;
+archive entry lookup via `--bin-name` is unchanged. If an `--exclude` word is
+a substring of an `--include` word, `grd` rejects the combination at startup
+because no asset could satisfy both.
+
 ## libc Preference
 
 On Linux targets, when a release ships both a glibc (`gnu`) and a musl asset for
@@ -405,6 +420,7 @@ repository in `~/.grd/state.toml`:
 - `--rename`: Install the extracted executable under a different filename. Does not change which file is picked from the archive, so `grd owner/prj --bin-name exe1 --rename exe2` extracts `exe1` and writes `exe2`. Also applies with `--no-decompress`.
 - `--select`: Force manual selection from filtered (OS/arch-matched) candidates
 - `--select-all`: Force manual selection from all available assets (ignores OS/arch filter)
+- `--include`: Comma-separated keywords every selected asset name must contain (case-insensitive)
 - `--exclude`: Comma-separated words to exclude from asset matching
 - `--no-decompress`: Save downloaded file without decompressing/extracting it
 - `--no-ext-filter`: Disable the default extension allowlist (see Extension Filter below)
